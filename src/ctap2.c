@@ -1193,9 +1193,9 @@ static int ctap2_write_getinfo(uint8_t *reply, uint16_t reply_max, uint16_t *rep
     reply[0] = CTAP2_ERR_SUCCESS;
 
     /* Map entries: versions, extensions, aaguid, options, maxMsgSize, pinProtocols,
-     * maxCredentialCountInList, maxCredentialIdLength
+     * maxCredentialCountInList, maxCredentialIdLength, algorithms
      */
-    if (wc_CBOR_EncodeMapStart(&c, 8) != 0) return -1;
+    if (wc_CBOR_EncodeMapStart(&c, 9) != 0) return -1;
 
     /* 1: versions */
     if (wc_CBOR_EncodeUint(&c, 1) != 0) return -1;
