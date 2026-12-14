@@ -617,12 +617,19 @@ static int encode_cose_pubkey(WOLFCOSE_CBOR_CTX *c, ecc_key *ecc, int32_t alg)
     return 0;
 }
 
+/* Report the same model identifier in makeCredential and getInfo. */
+static const uint8_t fidelio_aaguid[16] = {
+    0xf1, 0xde, 0x10, 0x01,
+    0x42, 0x42, 0x42, 0x42,
+    0x99, 0x99, 0xaa, 0xaa,
+    0xbb, 0xbb, 0xcc, 0xcc
+};
+
 static int build_authdata_attested(const uint8_t *rpIdHash, uint8_t flags, uint32_t counter,
                                    const uint8_t *credId, uint16_t credIdLen,
                                    struct cred_key *pubkey,
                                    uint8_t *authData, uint16_t authDataCap, uint16_t *authDataLen)
 {
-    uint8_t aaguid[16] = {0};
     uint16_t idx = 0;
     uint8_t counter_be[4];
     WOLFCOSE_CBOR_CTX cose;
@@ -632,7 +639,7 @@ static int build_authdata_attested(const uint8_t *rpIdHash, uint8_t flags, uint3
     counter_be[2] = (uint8_t)((counter >> 8) & 0xFF);
     counter_be[3] = (uint8_t)(counter & 0xFF);
 
-    if (authDataCap < (HASH_SZ + 1 + 4 + 16 + 2 + credIdLen))
+    if (authDataCap < (HASH_SZ + 1 + 4 + sizeof(fidelio_aaguid) + 2 + credIdLen))
         return -1;
 
     memcpy(&authData[idx], rpIdHash, HASH_SZ);
@@ -640,8 +647,8 @@ static int build_authdata_attested(const uint8_t *rpIdHash, uint8_t flags, uint3
     authData[idx++] = flags;
     memcpy(&authData[idx], counter_be, 4);
     idx += 4;
-    memcpy(&authData[idx], aaguid, sizeof(aaguid));
-    idx += sizeof(aaguid);
+    memcpy(&authData[idx], fidelio_aaguid, sizeof(fidelio_aaguid));
+    idx += sizeof(fidelio_aaguid);
     authData[idx++] = (uint8_t)(credIdLen >> 8);
     authData[idx++] = (uint8_t)(credIdLen & 0xFF);
     memcpy(&authData[idx], credId, credIdLen);
@@ -1172,13 +1179,6 @@ static int parse_getassert(const uint8_t *buf, uint16_t len, struct ga_params *o
  * fails to advance.
  */
 #define CTAP2_SIGN_COUNT 0u
-
-static const uint8_t fidelio_aaguid[16] = {
-    0xf1, 0xde, 0x10, 0x01,
-    0x42, 0x42, 0x42, 0x42,
-    0x99, 0x99, 0xaa, 0xaa,
-    0xbb, 0xbb, 0xcc, 0xcc
-};
 
 static int ctap2_write_getinfo(uint8_t *reply, uint16_t reply_max, uint16_t *reply_len)
 {
