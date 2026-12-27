@@ -117,10 +117,9 @@ target_include_directories(${PROJECT} PUBLIC
 
         target_compile_definitions( ${PROJECT} PUBLIC WOLFSSL_USER_SETTINGS)
 
-# The SDK defaults core 0 to a 2 KB stack, which is tight once ML-DSA and the
-# SP math are in play. SCRATCH_Y holds 4 KB and the bootrom's copy of the
-# second stage loader at its top has already run by the time main() does.
-target_compile_definitions(${PROJECT} PUBLIC PICO_STACK_SIZE=4096)
+# Thumb P-521 math can use over 8 KiB in one frame. Reserve room for the
+# whole CTAP call chain and interrupts in main SRAM (memmap_fidelio.ld).
+target_compile_definitions(${PROJECT} PUBLIC PICO_STACK_SIZE=16384)
 
 # Measurement/feature hook: extra wolfSSL feature macros.
 if(FIDELIO_EXTRA_DEFS)

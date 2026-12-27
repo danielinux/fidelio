@@ -153,9 +153,9 @@ void ForceZero(void *mem, word32 len)
 
 /* Attestation: fails, matching the wolfCrypt stubs; the leak paths under
  * test never reach it. */
-int att_key_init(ecc_key *key) { (void)key; return -1; }
-int att_cert_get(WC_RNG *rng, const uint8_t **der, uint32_t *der_len)
+int att_create(WC_RNG *rng, ecc_key *key, const uint8_t *rp_hash,
+               const uint8_t *nonce, const uint8_t **der, uint32_t *der_len)
 {
-    (void)rng; (void)der; (void)der_len;
+    (void)rng; (void)key; (void)rp_hash; (void)nonce; (void)der; (void)der_len;
     return -1;
 }

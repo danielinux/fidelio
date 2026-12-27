@@ -3,11 +3,11 @@
 
 #include <stdint.h>
 
-/* Largest CTAP2 message Fidelio will build or accept. Sized for an ML-DSA-87
- * assertion (4627-byte signature) and a makeCredential carrying a 2592-byte
- * public key; still inside the CTAPHID per-message ceiling of 7609 bytes.
+/* One initialization packet and at most 128 continuation packets.
+ * Keep the advertised limit, reassembly and response buffers in sync.
  */
-#define CTAP2_MAX_MSG_SIZE 8192
+#define CTAPHID_PACKET_SIZE 64
+#define CTAP2_MAX_MSG_SIZE ((CTAPHID_PACKET_SIZE - 7) + 128 * (CTAPHID_PACKET_SIZE - 5))
 
 /* Handle CTAP2 CBOR requests. Returns 0 on successful reply generation. */
 int ctap2_handle_cbor(const uint8_t *payload, uint16_t payload_len,

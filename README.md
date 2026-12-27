@@ -9,9 +9,9 @@ or other external component is required.
 
 ## What it supports
 
-- CTAP2/FIDO2 and WebAuthn, with CTAP1/U2F compatibility
+- CTAP 2.0 and 2.1 over USB HID, WebAuthn and legacy CTAP1/U2F
 - Physical user presence through a push-button
-- FIDO2 PINs and PIN-protected operations
+- PIN/UV protocols 2 and 1, with site-specific permissions for registration and sign-in
 - Up to 16 discoverable credentials, with one account per relying party
 - Unlimited non-discoverable credentials
 - The WebAuthn `hmac-secret` extension
@@ -20,16 +20,25 @@ or other external component is required.
 - A master secret reconstructed from the chip's SRAM power-on state instead of
   stored in flash
 
-Fidelio chooses the strongest credential algorithm offered by the relying
-party. Most existing services will negotiate ES256; newer algorithms work only
-with clients and services that support them.
+Fidelio chooses the first supported algorithm in the relying party's preference
+order. Most existing services will negotiate ES256. Newer algorithms require
+support from both the client and the service.
+
+`authenticatorGetInfo` reports a maximum CTAP message size of 7,609 bytes,
+the capacity of one 64-byte HID initialization report and 128 continuation
+reports after headers. The authenticator supports selection by touch,
+credential exclusion and PIN-based user verification. It has no built-in
+biometric verification or credential management interface.
 
 ## Quick start
 
 ### 1. Prepare the hardware
 
 Connect a normally-open push-button between GND and the board's presence pin.
-The firmware cannot approve registration or authentication without it.
+Registration and normal sign-in require a button press. A client can check a
+known credential ID without a touch by requesting `up=false`. The resulting
+assertion has the signed user-presence flag clear. This check cannot return a
+discoverable user handle or an `hmac-secret` result.
 
 | `BOARD` value | Board | Presence button | Indicator |
 |---|---|---|---|
@@ -118,6 +127,20 @@ Keep another login or recovery method for every important account. Losing the
 device means losing access to its credentials; a person holding both the key
 and any required first factor may also be able to authenticate.
 
+### PIN verification
+
+Clients can negotiate PIN/UV protocol 2 (preferred) or protocol 1. Once a PIN
+is set, creating a discoverable credential requires PIN verification.
+Non-discoverable registration can proceed with user presence alone when the
+service allows it. A CTAP 2.1 client can request a token restricted to one
+site and to registration, sign-in or both. Fidelio consumes the token when
+the user approves an operation. Unused tokens expire after 30 seconds.
+
+Three consecutive incorrect PIN entries require unplugging and reconnecting
+the key. The eight-attempt limit persists across power cycles. A successful
+PIN verification restores the retry count. After eight consecutive failures,
+a reset is required to set a new PIN.
+
 ### Discoverable credentials (passkeys)
 
 Non-discoverable credentials need no device storage: the service returns the
@@ -141,9 +164,13 @@ seconds. The indicator turns yellow while Fidelio erases the PUF checkpoint,
 PIN, counters, and discoverable credentials. It then returns to the two-boot
 enrollment sequence.
 
-This permanently invalidates every credential created by the device, including
-non-discoverable credentials. Revoke the old key at every service; its previous
-master secret cannot be recovered.
+A client can also request a CTAP reset during the first ten seconds after
+power-on. This requires a button press. It clears the PIN and vault and
+rotates the master secret while retaining the SRAM enrollment.
+
+Either reset permanently invalidates every credential created by the device,
+including non-discoverable credentials. Revoke the old key at every service.
+The previous master secret cannot be recovered.
 
 ## Security model
 
@@ -161,14 +188,17 @@ the authenticator: the other chip has a different SRAM response and derives
 different keys. The master secret exists in RAM only while the enrolled device
 is powered.
 
-The attestation key is derived from the same master secret, so it is unique
-to each device and never leaves it. The self-signed certificate that carries
-its public key is built on demand and kept in RAM only; a CTAP2 reset rotates
-the PUF salt and re-derives a fresh identity before the next attestation.
-This is basic (self-signed) attestation: no relying party has this key on a CA
-list, so the certificate is not verifiable to them. What it gives is
-per-device uniqueness: extracting the key from one unit no longer forges
-attestations for the fleet.
+For each CTAP2 or U2F registration, Fidelio derives a separate P-256
+attestation key from the master secret, the relying party hash and a fresh
+credential nonce. The firmware builds a self-signed certificate in RAM and
+discards the signing key after use. This keeps registrations from sharing
+a stable attestation public key or serial number. The AAGUID identifies the
+Fidelio model and is shared across devices.
+
+The certificate includes the Basic Constraints extension with `CA=false`.
+A verifier can check the registration signature. The certificate provides
+no manufacturer-backed proof of device origin. A service that does not need
+attestation can request WebAuthn attestation conveyance `none`.
 
 Fidelio reports a WebAuthn signature counter of zero. WebAuthn permits this,
 and a global counter would allow activity at different relying parties to be
@@ -188,6 +218,13 @@ credentials continue to work as long as the PUF profile is unchanged. Changing
 `WC_PUF_BCH_T` or `WC_PUF_NUM_CODEWORDS` in `src/user_settings.h` makes the
 stored profile incompatible and produces halt code 3 instead of silently
 deriving a different secret.
+
+Existing PINs, credential IDs and `hmac-secret` results remain usable after
+this upgrade. New registrations requesting `hmac-secret` distinguish verified
+and unverified use. They mark this in the authenticated credential ID and
+require firmware that understands the new flag. Avoid downgrading firmware
+after creating these credentials. Updating the firmware does not change
+attestation certificates already held by services.
 
 ## LED halt codes
 
@@ -275,6 +312,28 @@ Run the host-side COSE wire-format regression test with:
 ```sh
 make -C tests run
 ```
+
+On Linux, the full host suite also exercises HID framing, U2F, packed
+attestation, both PIN protocols, scoped tokens and all credential algorithms.
+Use Python with `fido2` and `cryptography` versions that support ML-DSA
+(tested with `fido2` 2.2.1). The tests
+use simulated flash, time, button input and a synthetic device secret.
+No physical security key is required.
+
+```sh
+make -C tests check PYTHON=python3
+```
+
+The standalone OpenSSL certificate check additionally needs a host build of
+wolfSSL with certificate generation enabled. See `tests/att_test.c` for the
+configure flags and pass `WOLFSSL_CERTGEN_SRC=/path/to/wolfssl` to make.
+The HID tests verify packed attestation even if that standalone check is skipped.
+
+For an on-device check, connect only a **test** Fidelio and run
+`python3 scripts/fido2_flow.py`. The script prompts for the PIN unless
+`FIDO_PIN` is set. If no PIN is configured, it sets one and optionally changes
+it to `FIDO_PIN_NEW`. It registers a non-discoverable test credential and
+verifies the registration and sign-in signatures.
 
 For GitHub, open **Settings → Password and authentication → Two-factor
 authentication → Security keys**, register a new key, and press the Fidelio

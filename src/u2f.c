@@ -49,10 +49,6 @@
 #define HASH_SZ   32
 #define NONCE_SZ  32
 
-
-#define U2FHID_PACKET_SIZE 64
-#define U2FHID_MAX_PAYLOAD (U2FHID_PACKET_SIZE - 7 + 128 * (U2FHID_PACKET_SIZE - 5)) /* = 7609 bytes */
-
 extern void ForceZero(void* mem, word32 len);
 
 #define FLASH_CTR_ADDR0_OFF 0x70000
@@ -71,7 +67,7 @@ static uint32_t U2F_Counter = 0;
 static void write_counter_page(uint32_t flash_off, uint32_t value)
 {
     uint8_t page_buf[FLASH_PAGE_SIZE];
-    memcpy(page_buf, (const void *)(XIP_BASE + flash_off), FLASH_PAGE_SIZE);
+    memcpy(page_buf, (const void *)((uintptr_t)XIP_BASE + flash_off), FLASH_PAGE_SIZE);
     memcpy(page_buf, &value, 4);
     fidelio_flash_program(flash_off, page_buf, FLASH_PAGE_SIZE);
 }
@@ -139,13 +135,13 @@ struct __attribute__((packed)) u2fhid_init_packet {
     uint32_t cid;
     uint8_t hid_cmd;
     uint8_t payload_len[2];
-    uint8_t data[U2FHID_PACKET_SIZE - 7];
+    uint8_t data[CTAPHID_PACKET_SIZE - 7];
 };
 
 struct __attribute__((packed)) u2fhid_cont_packet {
     uint32_t cid;
     uint8_t seq; /* sequence number, 0-127 */
-    uint8_t data[U2FHID_PACKET_SIZE - 5];
+    uint8_t data[CTAPHID_PACKET_SIZE - 5];
 };
 
 struct __attribute__((packed)) u2fhid_generic_packet {
@@ -160,7 +156,7 @@ struct u2f_message {
     uint16_t len;
     uint16_t rx_len;
     uint8_t exp_seq;
-    uint8_t data[U2FHID_MAX_PAYLOAD];
+    uint8_t data[CTAP2_MAX_MSG_SIZE];
 };
 
 
@@ -195,8 +191,7 @@ struct __attribute__((packed)) u2f_raw_hdr {
 /* Must hold the largest CTAP2 reply. An ML-DSA-87 assertion is a 4627-byte
  * signature plus authData and the credential descriptor; a makeCredential
  * carries a 2592-byte public key inside authData plus the attestation
- * certificate. 8 KiB covers both and still fits the CTAPHID ceiling of 7609
- * payload bytes per message.
+ * certificate. Both fit in one CTAPHID message.
  */
 #define RESPONSE_MAX_SIZE CTAP2_MAX_MSG_SIZE
 
@@ -219,11 +214,11 @@ static uint32_t U2F_cmd_reply_cid = 0;
 
 static int ctaphid_send(uint8_t cmd, uint16_t sz, bool append_status_word)
 {
-    uint8_t u2h_msg[U2FHID_PACKET_SIZE];
+    uint8_t u2h_msg[CTAPHID_PACKET_SIZE];
     struct u2fhid_init_packet *ip;
     uint32_t len;
 
-    memset(u2h_msg, 0, U2FHID_PACKET_SIZE);
+    memset(u2h_msg, 0, CTAPHID_PACKET_SIZE);
     U2F_cmd_reply_sent = 0;
     U2F_cmd_reply_seq = 0;
     if (append_status_word) {
@@ -240,11 +235,11 @@ static int ctaphid_send(uint8_t cmd, uint16_t sz, bool append_status_word)
     ip->hid_cmd = 0x80 | cmd;
     ip->payload_len[0] = ((U2F_cmd_reply_size) & 0xFF00) >> 8;
     ip->payload_len[1] = (U2F_cmd_reply_size) & 0xFF;
-    len = U2FHID_PACKET_SIZE - 7;
+    len = CTAPHID_PACKET_SIZE - 7;
     if (U2F_cmd_reply_size < len)
         len = U2F_cmd_reply_size;
     memcpy(u2h_msg + 7, U2F_cmd_reply, len);
-    tud_hid_report(0, u2h_msg, U2FHID_PACKET_SIZE);
+    tud_hid_report(0, u2h_msg, CTAPHID_PACKET_SIZE);
     U2F_cmd_reply_sent = len;
     return 0;
 }
@@ -263,7 +258,7 @@ static int ctaphid_send(uint8_t cmd, uint16_t sz, bool append_status_word)
  */
 static void ctaphid_send_error(uint32_t cid, uint8_t err)
 {
-    uint8_t frame[U2FHID_PACKET_SIZE];
+    uint8_t frame[CTAPHID_PACKET_SIZE];
 
     U2F_cmd_reply_sent = 0;
     U2F_cmd_reply_size = 0;
@@ -367,27 +362,19 @@ static uint16_t fido_register(struct u2f_raw_hdr *hdr, uint16_t len)
     if (wc_ecc_init(&user_ecc) != 0)
         goto cleanup;
 
-    /* Per-device attestation key and certificate, both derived from the PUF
-     * secret (src/att.c). att_key_init() initialises cert_ecc itself and
-     * leaves it zeroed on failure, which is safe to free below.
-     */
-    if (att_key_init(&cert_ecc) != 0) {
-        sw = 0x6113;
+    ret = wc_RNG_GenerateBlock(&rng, handle_nonce, NONCE_SZ);
+    if (ret != 0) {
+        sw = 0x6114;
         goto cleanup;
     }
-    if (att_cert_get(&rng, &att_der, &att_der_len) != 0) {
+    if (att_create(&rng, &cert_ecc, application, handle_nonce,
+                   &att_der, &att_der_len) != 0) {
         sw = 0x6113;
         goto cleanup;
     }
 
     /* Calculate private key (nonce + application) */
-    ret = wc_HmacInit(&hmac, NULL, 0);
-    if (ret != 0) {
-        sw = 0x6114;
-        goto cleanup;
-    }
-    ret = wc_RNG_GenerateBlock(&rng, handle_nonce, NONCE_SZ);
-    if (ret != 0) {
+    if (wc_HmacInit(&hmac, NULL, 0) != 0) {
         sw = 0x6114;
         goto cleanup;
     }
@@ -660,15 +647,22 @@ static uint16_t fido_getversion(struct u2f_raw_hdr *hdr, uint16_t len)
 static uint16_t parse_u2f_raw_msg(void)
 {
     struct u2f_raw_hdr *hdr = (struct u2f_raw_hdr *)(U2F_Message.data);
-    uint32_t len = U2F_Message.len - sizeof(struct u2f_raw_hdr);
-
-
+    uint32_t len;
     if (U2F_Message.len < sizeof(struct u2f_raw_hdr))
         return EWRONGLEN;
-    if (U2F_Message.len > U2FHID_MAX_PAYLOAD)
+    if (U2F_Message.len > CTAP2_MAX_MSG_SIZE)
         return EWRONGLEN;
     if (hdr->cla != 0x00)
         return ECLAUNSUPP;
+    len = U2F_Message.len - sizeof(*hdr);
+    if (hdr->ins == U2F_REGISTER_INS || hdr->ins == U2F_AUTHENTICATE_INS) {
+        /* Extended APDUs may append a two-byte expected response length
+         * (Le). Only the Lc bytes are part of the U2F request. */
+        uint32_t lc = ((uint32_t)hdr->len[1] << 8) | hdr->len[2];
+        if (hdr->len[0] != 0 || (len != lc && len != lc + 2))
+            return EWRONGLEN;
+        len = lc;
+    }
     switch(hdr->ins) {
         case U2F_REGISTER_INS:
             return fido_register(hdr, (uint16_t)len);
@@ -703,7 +697,7 @@ void device_counter_inc(void)
 
 static void ctap_init_reply(void)
 {
-    uint8_t reply[U2FHID_PACKET_SIZE];
+    uint8_t reply[CTAPHID_PACKET_SIZE];
     memset(reply, 0, sizeof(reply));
     memcpy(reply, &U2F_Message.cid, sizeof(uint32_t));
     reply[4] = CTAP_CMD_INIT | 0x80; 
@@ -715,8 +709,8 @@ static void ctap_init_reply(void)
     reply[20] = 2; /* Maj V*/
     reply[21] = 0; /* Min V*/
     reply[22] = 0; /* Build V */
-    reply[23] = 0x05; /* cap flags: wink + CBOR */
-    tud_hid_report(0, reply, U2FHID_PACKET_SIZE);
+    reply[23] = 0x04; /* CBOR and legacy MSG. WINK is unsupported. */
+    tud_hid_report(0, reply, CTAPHID_PACKET_SIZE);
 }
 
 static uint16_t parse_u2f_raw(void)
@@ -767,7 +761,7 @@ int parse_u2fhid_packet(const uint8_t *data)
         /* Init packet. Start a new buffer. */
         ip = (const struct u2fhid_init_packet *)gp;
         len = (uint16_t)((uint16_t)(ip->payload_len[0]) << 8U) + ip->payload_len[1];
-        if (len > U2FHID_MAX_PAYLOAD) {
+        if (len > CTAP2_MAX_MSG_SIZE) {
             ctaphid_send_error(ip->cid, CTAPHID_ERR_INVALID_LEN);
             return EWRONGLEN;
         }
@@ -776,8 +770,8 @@ int parse_u2fhid_packet(const uint8_t *data)
         U2F_Message.len = len;
         memcpy(&U2F_Message.cid, &ip->cid, sizeof(uint32_t)); 
         U2F_Message.cmd = ip->hid_cmd & 0x7F;
-        memcpy(U2F_Message.data, ip->data, U2FHID_PACKET_SIZE - 7);
-        U2F_Message.rx_len = U2FHID_PACKET_SIZE - 7;
+        memcpy(U2F_Message.data, ip->data, CTAPHID_PACKET_SIZE - 7);
+        U2F_Message.rx_len = CTAPHID_PACKET_SIZE - 7;
         U2F_Message.exp_seq = 0;
     } else {
         /* Continuation packet */
@@ -802,7 +796,7 @@ int parse_u2fhid_packet(const uint8_t *data)
         if (U2F_Message.exp_seq >= 128)
             U2F_Message.exp_seq = 0;
 
-        sz_rx = U2FHID_PACKET_SIZE - 5;
+        sz_rx = CTAPHID_PACKET_SIZE - 5;
         if (sz_rx > (U2F_Message.len - U2F_Message.rx_len))
             sz_rx = U2F_Message.len - U2F_Message.rx_len;
         memcpy(U2F_Message.data + U2F_Message.rx_len, cp->data, sz_rx);
@@ -835,7 +829,7 @@ void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t rep
     (void) report_id;
     (void) report_type;
 
-    if (bufsize != U2FHID_PACKET_SIZE)
+    if (bufsize != CTAPHID_PACKET_SIZE)
         return;
     parse_u2fhid_packet(buffer);
     
@@ -867,18 +861,18 @@ void tud_hid_report_complete_cb(uint8_t instance, uint8_t const* report, uint8_t
      */
     if (U2F_cmd_reply_sent < U2F_cmd_reply_size) {
         uint16_t remain_size;
-        uint8_t u2h_msg[U2FHID_PACKET_SIZE];
-        memset(u2h_msg, 0, U2FHID_PACKET_SIZE);
+        uint8_t u2h_msg[CTAPHID_PACKET_SIZE];
+        memset(u2h_msg, 0, CTAPHID_PACKET_SIZE);
         memcpy(u2h_msg, &U2F_cmd_reply_cid, sizeof(U2F_cmd_reply_cid));
         /* 7-bit sequence, wraps at 128 per CTAPHID. */
         u2h_msg[4] = (uint8_t)(U2F_cmd_reply_seq & 0x7FU);
         U2F_cmd_reply_seq++;
-        remain_size = U2FHID_PACKET_SIZE - 5;
+        remain_size = CTAPHID_PACKET_SIZE - 5;
         if (remain_size > U2F_cmd_reply_size - U2F_cmd_reply_sent)
             remain_size = (uint16_t)(U2F_cmd_reply_size - U2F_cmd_reply_sent);
         memcpy(u2h_msg + 5, U2F_cmd_reply + U2F_cmd_reply_sent, remain_size); 
         U2F_cmd_reply_sent += remain_size;
-        tud_hid_report(0, u2h_msg, U2FHID_PACKET_SIZE);
+        tud_hid_report(0, u2h_msg, CTAPHID_PACKET_SIZE);
     } else {
         U2F_cmd_reply_sent = 0;
         U2F_cmd_reply_size = 0;

@@ -19,7 +19,7 @@
  *
  */
 
-/* Per-device attestation key and certificate. See att.h for the why. */
+/* Per-registration attestation key and certificate. See att.h for the why. */
 
 #include <string.h>
 #include "att.h"
@@ -38,71 +38,33 @@
  * label ("fidelio-cred-v2", cred_alg.c) so the two derivations can never
  * collide, and versioned so a future key-format change is a label change.
  */
-#define ATT_LABEL     "fidelio-attest-v1"
+#define ATT_LABEL     "fidelio-attest-v2"
 #define ATT_LABEL_LEN (sizeof(ATT_LABEL) - 1)
 
-/* The generated certificate: same distinguished name, validity window and
- * extensions as the development certificate it replaces, so only the public
- * key, the serial and the signature differ per unit. 546 bytes there; the
- * slack absorbs a shorter or longer ECDSA signature.
- */
+/* Single-threaded USB dispatch copies the DER before the next request. */
 #define ATT_CERT_MAX 768
-
-/* The cached certificate is only good for the master secret it was built
- * from. CTAP2_CMD_RESET rotates the PUF salt and re-derives that secret in
- * place, with no reboot (puf_rotate_salt()), so a cache keyed on "have we
- * built one yet" would keep serving a certificate whose public key no longer
- * matches the signing key: packed attestation would stop verifying and
- * registration would stay broken until a power cycle. Keying it on a tag of
- * the secret covers any future in-place rotation too, with no reset hook for
- * a later caller to forget.
- */
-#define ATT_TAG_LABEL "fidelio-attest-tag-v1"
-#define ATT_TAG_SZ    8
+static uint8_t att_cert[ATT_CERT_MAX];
 
 /* id-fido-u2f-ce-transports. wolfSSL has no token for it, hence
  * WOLFSSL_EKU_OID in user_settings.h.
  */
 #define ATT_EKU_OID "1.3.6.1.4.1.45724.2.1.1"
 
-static uint8_t att_cert[ATT_CERT_MAX];
-static uint32_t att_cert_len = 0;
-static uint8_t att_cert_tag[ATT_TAG_SZ];
-
-/* One-way and truncated, so it identifies the secret without standing in for
- * it. A separate label from the key derivation keeps the two independent.
+/* Bind the attestation identity to both the relying party and the
+ * freshly generated credential nonce. Even two registrations on the same
+ * site then have different public keys, serial numbers and key identifiers.
  */
-static int att_secret_tag(const uint8_t *secret, uint8_t *tag)
+static int att_key_init(ecc_key *key, const uint8_t *rp_hash, const uint8_t *nonce)
 {
-    return wc_HKDF_Expand(WC_SHA256, secret, HASH_SZ,
-                          (const byte *)ATT_TAG_LABEL,
-                          (word32)(sizeof(ATT_TAG_LABEL) - 1), tag,
-                          ATT_TAG_SZ);
-}
-
-static int att_derive_priv(const uint8_t *secret, uint8_t counter,
-                           uint8_t *priv)
-{
-    uint8_t info[ATT_LABEL_LEN + 1];
-    int ret;
-
-    memcpy(info, ATT_LABEL, ATT_LABEL_LEN);
-    info[ATT_LABEL_LEN] = counter;
-    ret = wc_HKDF_Expand(WC_SHA256, secret, HASH_SZ, info, sizeof(info),
-                         priv, ECC_SZ);
-    ForceZero(info, sizeof(info));
-    return ret;
-}
-
-int att_key_init(ecc_key *key)
-{
+    uint8_t info[ATT_LABEL_LEN + 2 * HASH_SZ + 1];
     const uint8_t *secret;
     uint8_t priv[ECC_SZ];
     uint8_t attempt;
     int ret = -1;
 
-    if (key == NULL)
-        return -1;
+    memcpy(info, ATT_LABEL, ATT_LABEL_LEN);
+    memcpy(info + ATT_LABEL_LEN, rp_hash, HASH_SZ);
+    memcpy(info + ATT_LABEL_LEN + HASH_SZ, nonce, HASH_SZ);
     secret = device_get_secret();
     if (secret == NULL)
         return -1;
@@ -112,7 +74,9 @@ int att_key_init(ecc_key *key)
      * not. Same construction as derive_ecc() in cred_alg.c.
      */
     for (attempt = 0; attempt < 16; attempt++) {
-        if (att_derive_priv(secret, attempt, priv) != 0)
+        info[sizeof(info) - 1] = attempt;
+        if (wc_HKDF_Expand(WC_SHA256, secret, HASH_SZ, info, sizeof(info),
+                           priv, sizeof(priv)) != 0)
             break;
         if (wc_ecc_init(key) != 0)
             break;
@@ -152,9 +116,8 @@ static void att_set_validity(Cert *cert)
     cert->afterDateSz = ASN_UTC_TIME_SIZE + 1;
 }
 
-/* Serial from the public key, so it is stable for the unit and distinct
- * between units without needing stored state. The top bit is cleared to keep
- * the DER INTEGER positive without a leading pad byte.
+/* Derive the serial from the registration public key. Clear the top bit
+ * to keep the DER INTEGER positive without a leading pad byte.
  */
 static int att_set_serial(Cert *cert, ecc_key *key)
 {
@@ -198,21 +161,20 @@ static void att_set_name(Cert *cert)
     strcpy(cert->subject.commonName, "U2F-HID");
 }
 
-static int att_cert_build(WC_RNG *rng)
+int att_create(WC_RNG *rng, ecc_key *key, const uint8_t *rp_hash,
+               const uint8_t *nonce, const uint8_t **der, uint32_t *der_len)
 {
-    /* Static: an ecc_key local would put an 800+ byte frame on a 4 KB
-     * stack that already carries the fido_register chain above us.
-     * Single-threaded firmware; zeroed on every exit path. */
-    static ecc_key key;
     Cert *cert;
     int body, ret = -1;
 
-    if (att_key_init(&key) != 0)
+    if (!key)
+        return -1;
+    memset(key, 0, sizeof(*key));
+    if (!rng || !rp_hash || !nonce || !der || !der_len ||
+        att_key_init(key, rp_hash, nonce) != 0)
         return -1;
 
-    /* ~6 KB with the certificate-extension fields; the main stack is 4 KB
-     * (PICO_STACK_SIZE), so this cannot be a local.
-     */
+    /* Keep the ~6 KiB certificate structure off the signing stack. */
     cert = (Cert *)XMALLOC(sizeof(Cert), NULL, DYNAMIC_TYPE_CERT);
     if (cert == NULL)
         goto out_key;
@@ -222,12 +184,14 @@ static int att_cert_build(WC_RNG *rng)
     cert->sigType = CTC_SHA256wECDSA;
     cert->selfSigned = 1;
     cert->isCA = 0;
+    /* WebAuthn packed attestation requires Basic Constraints with CA=false. */
+    cert->basicConstSet = 1;
     cert->daysValid = 0;    /* superseded by the explicit dates below */
     att_set_validity(cert);
     att_set_name(cert);
-    if (att_set_serial(cert, &key) != 0)
+    if (att_set_serial(cert, key) != 0)
         goto out_cert;
-    if (wc_SetSubjectKeyIdFromPublicKey_ex(cert, ECC_TYPE, &key) != 0)
+    if (wc_SetSubjectKeyIdFromPublicKey_ex(cert, ECC_TYPE, key) != 0)
         goto out_cert;
     /* id-fido-u2f-ce-transports, as the development certificate carried it.
      */
@@ -235,56 +199,26 @@ static int att_cert_build(WC_RNG *rng)
                              NULL) != 0)
         goto out_cert;
 
-    body = wc_MakeCert_ex(cert, att_cert, sizeof(att_cert), ECC_TYPE, &key,
+    body = wc_MakeCert_ex(cert, att_cert, sizeof(att_cert), ECC_TYPE, key,
                           rng);
     if (body < 0)
         goto out_cert;
     body = wc_SignCert_ex(cert->bodySz, cert->sigType, att_cert,
-                          sizeof(att_cert), ECC_TYPE, &key, rng);
+                          sizeof(att_cert), ECC_TYPE, key, rng);
     if (body < 0)
         goto out_cert;
 
-    att_cert_len = (uint32_t)body;
+    *der = att_cert;
+    *der_len = (uint32_t)body;
     ret = 0;
 
 out_cert:
     ForceZero(cert, sizeof(Cert));
     XFREE(cert, NULL, DYNAMIC_TYPE_CERT);
 out_key:
-    wc_ecc_free(&key);
-    ForceZero(&key, sizeof(key));
-    if (ret != 0)
-        att_cert_len = 0;
-    return ret;
-}
-
-int att_cert_get(WC_RNG *rng, const uint8_t **der, uint32_t *der_len)
-{
-    const uint8_t *secret;
-    uint8_t tag[ATT_TAG_SZ];
-    int ret = -1;
-
-    if (rng == NULL || der == NULL || der_len == NULL)
-        return -1;
-    secret = device_get_secret();
-    if (secret == NULL)
-        return -1;
-    if (att_secret_tag(secret, tag) != 0)
-        return -1;
-
-    if (att_cert_len == 0 || memcmp(tag, att_cert_tag, ATT_TAG_SZ) != 0) {
-        if (att_cert_build(rng) == 0) {
-            memcpy(att_cert_tag, tag, ATT_TAG_SZ);
-            ret = 0;
-        }
-    } else {
-        ret = 0;
+    if (ret != 0) {
+        wc_ecc_free(key);
+        ForceZero(key, sizeof(*key));
     }
-
-    ForceZero(tag, sizeof(tag));
-    if (ret != 0)
-        return -1;
-    *der = att_cert;
-    *der_len = att_cert_len;
-    return 0;
+    return ret;
 }

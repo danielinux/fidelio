@@ -57,7 +57,7 @@
 
 /* ML-DSA / FIPS 204 (COSE -48/-49/-50), RFC 9964 seed-based keys.
  * SMALL_MEM keeps the working set down; wc_MlDsaKey is ~7.9 KB on its own and
- * cannot live on the 4 KB core-0 stack, so callers must keep it static.
+ * is kept static to leave space for the signing call chain.
  */
 #define WOLFSSL_HAVE_MLDSA
 #define WOLFSSL_MLDSA_SMALL_MEM
@@ -171,7 +171,9 @@ extern int custom_random_seed(unsigned char* output, unsigned int sz);
  */
 #define WOLFSSL_SP_SMALL
 //#define WOLFSSL_SP_ARM_ARCH 4
+#if defined(__thumb__)
 #define WOLFSSL_SP_ARM_THUMB_ASM
+#endif
 
 /* Disables - For minimum wolfCrypt build */
 /* Fidelio never derives keys from passwords; also drops the encrypted-key
@@ -201,11 +203,7 @@ extern int custom_random_seed(unsigned char* output, unsigned int sz);
 #define WOLFSSL_NO_SOCK
 
 
-/* SP temporaries go on the heap, not the stack: core 0's stack is pinned to
- * SCRATCH_Y's 4 KB by the SDK memory map, which P-521 and ML-DSA would
- * overflow. Running from flash leaves ~240 KB of RAM for the heap, so this
- * costs nothing. NO_DYN_STACK stays on to keep alloca out of the picture.
- */
+/* Keep variable-sized SP temporaries off the call stack. */
 #define WOLFSSL_SP_NO_DYN_STACK
 
 #endif /* !H_USER_SETTINGS_ */

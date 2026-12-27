@@ -1,10 +1,9 @@
 /* Fidelio memory map.
  *
- * Copied verbatim from
+ * Adapted from
  *   pico-sdk/src/rp2_common/pico_standard_link/memmap_default.ld
- * (pico-sdk 1.3.1, the pinned submodule revision) with one addition: the
- * .puf_sram NOLOAD section reserving the SRAM PUF response at the base of
- * SCRATCH_X. Search for "Fidelio:" below for the delta.
+ * (pico-sdk 1.3.1). Fidelio reserves the SRAM PUF response at the base
+ * of SCRATCH_X and places the core 0 stack at the top of main SRAM.
  *
  * The image executes from flash over XIP; only functions marked
  * __not_in_flash_func() land in .time_critical* inside .data, which crt0
@@ -206,7 +205,7 @@ SECTIONS
      *
      * SCRATCH_X is the only bank on RP2040 that qualifies: the bootrom copies
      * the second stage loader to the top of SRAM and keeps its stack there,
-     * which is SCRATCH_Y; core 0's stack is SCRATCH_Y (__StackTop). Placing
+     * which is SCRATCH_Y. Core 0 uses main SRAM after boot. Placing
      * the region first means a future user of .scratch_x.* is displaced rather
      * than silently overlapping the PUF response, and Fidelio does not link
      * pico_multicore, so core 1's stack cannot claim the bank either.
@@ -252,15 +251,7 @@ SECTIONS
         __HeapLimit = .;
     } > RAM
 
-    /* .stack*_dummy section doesn't contains any symbols. It is only
-     * used for linker to calculate size of stack sections, and assign
-     * values to stack symbols later
-     *
-     * stack1 section may be empty/missing if platform_launch_core1 is not used */
-
-    /* by default we put core 0 stack at the end of scratch Y, so that if core 1
-     * stack is not used then all of SCRATCH_X is free.
-     */
+    /* The SDK provides the stack sizes via input sections. */
     .stack1_dummy (COPY):
     {
         *(.stack1*)
@@ -268,18 +259,19 @@ SECTIONS
     .stack_dummy (COPY):
     {
         *(.stack*)
-    } > SCRATCH_Y
+    } > RAM
 
     .flash_end : {
         __flash_binary_end = .;
     } > FLASH
 
-    /* stack limit is poorly named, but historically is maximum heap ptr */
-    __StackLimit = ORIGIN(RAM) + LENGTH(RAM);
     __StackOneTop = ORIGIN(SCRATCH_X) + LENGTH(SCRATCH_X);
-    __StackTop = ORIGIN(SCRATCH_Y) + LENGTH(SCRATCH_Y);
+    __StackTop = ORIGIN(RAM) + LENGTH(RAM);
     __StackOneBottom = __StackOneTop - SIZEOF(.stack1_dummy);
     __StackBottom = __StackTop - SIZEOF(.stack_dummy);
+    /* The SDK uses __StackLimit as the maximum heap address in _sbrk. */
+    __StackLimit = __StackBottom;
+    ASSERT(__StackTop <= __puf_sram_start__, "core 0 stack overlaps SRAM PUF")
     PROVIDE(__stack = __StackTop);
 
     /* Check if data + heap + stack exceeds RAM limit */

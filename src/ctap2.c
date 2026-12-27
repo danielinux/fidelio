@@ -1,4 +1,4 @@
-/* CTAP2 handling (minimal) */
+/* CTAP 2.0 and 2.1 authenticator commands. */
 
 #include <string.h>
 #include <stdint.h>
@@ -30,45 +30,45 @@
 
 extern void ForceZero(void* mem, word32 len);
 
-/* CTAP2 status codes (subset). */
-#define CTAP2_ERR_SUCCESS            0x00
-#define CTAP2_ERR_INVALID_COMMAND    0x01
-#define CTAP2_ERR_INVALID_LENGTH     0x03
-#define CTAP2_ERR_UNSUPPORTED_ALGORITHM 0x26
-#define CTAP2_ERR_PIN_REQUIRED       0x36
-#define CTAP2_ERR_INVALID_CBOR       0x12
-#define CTAP2_ERR_NO_CREDENTIALS     0x2E
-#define CTAP2_ERR_PIN_INVALID        0x31
-#define CTAP2_ERR_PIN_BLOCKED        0x34
-#define CTAP2_ERR_PIN_NOT_SET        0x35
-#define CTAP2_ERR_PIN_AUTH_INVALID   0x33
-#define CTAP2_ERR_PIN_POLICY_VIOLATION 0x37
-#define CTAP2_ERR_KEY_STORE_FULL     0x28
-#define CTAP2_ERR_USER_ACTION_TIMEOUT 0x3A
+/* CTAP status codes used by this authenticator. */
+#define CTAP2_ERR_SUCCESS                   0x00
+#define CTAP2_ERR_INVALID_COMMAND           0x01
+#define CTAP2_ERR_INVALID_PARAMETER         0x02
+#define CTAP2_ERR_INVALID_LENGTH            0x03
+#define CTAP2_ERR_INVALID_CBOR              0x12
+#define CTAP2_ERR_MISSING_PARAMETER         0x14
+#define CTAP2_ERR_CREDENTIAL_EXCLUDED       0x19
+#define CTAP2_ERR_UNSUPPORTED_ALGORITHM     0x26
+#define CTAP2_ERR_KEY_STORE_FULL            0x28
+#define CTAP2_ERR_UNSUPPORTED_OPTION        0x2B
+#define CTAP2_ERR_INVALID_OPTION            0x2C
+#define CTAP2_ERR_NO_CREDENTIALS            0x2E
+#define CTAP2_ERR_USER_ACTION_TIMEOUT       0x2F
+#define CTAP2_ERR_NOT_ALLOWED               0x30
+#define CTAP2_ERR_PIN_INVALID               0x31
+#define CTAP2_ERR_PIN_BLOCKED               0x32
+#define CTAP2_ERR_PIN_AUTH_INVALID          0x33
+#define CTAP2_ERR_PIN_AUTH_BLOCKED          0x34
+#define CTAP2_ERR_PIN_NOT_SET               0x35
+#define CTAP2_ERR_PIN_REQUIRED              0x36
+#define CTAP2_ERR_PIN_POLICY_VIOLATION      0x37
+#define CTAP2_ERR_INVALID_SUBCOMMAND        0x3E
+#define CTAP2_ERR_UNAUTHORIZED_PERMISSION   0x40
+#define CTAP2_ERR_OTHER                     0x7F
 
-#define CTAP2_PIN_PROTOCOL_SUPPORTED 1
 #define CTAP2_CMD_MAKE_CREDENTIAL    0x01
 #define CTAP2_CMD_GET_ASSERTION      0x02
 #define CTAP2_CMD_GET_INFO           0x04
 #define CTAP2_CMD_CLIENT_PIN         0x06
+#define CTAP2_CMD_RESET              0x07
+#define CTAP2_CMD_SELECTION          0x0B
 
-#define PUBKEY_SZ 65
-#define PARAM_SZ  32
 #define ECC_SZ    32
 #define HASH_SZ   32
 #define NONCE_SZ  32
 #define SIGMAX_SZ 75
 
-/* COSE key parameters */
-#define COSE_KEY_KTY_LABEL 1
-#define COSE_KEY_ALG_LABEL 3
-#define COSE_KEY_CRV_LABEL -1
-#define COSE_KEY_X_LABEL   -2
-#define COSE_KEY_Y_LABEL   -3
-
-#define COSE_KTY_EC2 2
 #define COSE_ALG_ES256 -7
-#define COSE_CRV_P256 1
 #define COSE_ALG_ECDH_ES_HKDF256 -25
 
 /* Two sectors, written alternately. A single sector must be erased before it
@@ -83,9 +83,7 @@ extern void ForceZero(void* mem, word32 len);
 #define FLASH_PIN_MAGIC    0x50494E21 /* 'PIN!' */
 #define PIN_MAX_RETRIES    8
 
-#define CTAP2_CMD_RESET           0x07
-
-/* Credential ID: alg(1) || nonce(32) || tag(32).
+/* Credential ID: flags and algorithm (1 byte) || nonce(32) || tag(32).
  *
  * Fidelio stores nothing per credential, so the ID must carry everything
  * needed to reconstruct the key: which algorithm it is, and the nonce that
@@ -96,6 +94,10 @@ extern void ForceZero(void* mem, word32 len);
  * bogus ID costs a HMAC rather than an ML-DSA keygen.
  */
 #define CRED_ID_LEN CRED_ID_LEN_MAX
+#define CRED_LIST_MAX 8
+/* The high bit is authenticated along with the algorithm. Older credentials
+ * must keep returning their original hmac-secret output after an upgrade. */
+#define CRED_HMAC_UV_SEPARATE 0x80
 
 
 /* CBOR (RFC 8949) encoding and decoding is provided by wolfCOSE. The helpers
@@ -207,36 +209,48 @@ static struct pin_state pin_store;
 static bool pin_loaded = false;
 /* Offset the live copy came from; the next save goes to the other one. */
 static uint32_t pin_cur_off = FLASH_PIN_A_OFF;
-static bool pin_token_valid = false;
-/* Consecutive pinAuth (token) failures. RAM only and reset on success; see
- * pin_require_for_op().
- */
 #define PIN_AUTH_MAX_FAILS 3
-static uint8_t pin_auth_fails = 0;
-static uint8_t pin_token[32];
+#define PIN_PERMISSION_MC  0x01
+#define PIN_PERMISSION_GA  0x02
+#define PIN_USB_TIMEOUT_US 30000000ULL
 
-static ecc_key pin_agree_key;
-static uint8_t pin_agree_qx[ECC_SZ];
-static uint8_t pin_agree_qy[ECC_SZ];
-static bool pin_agree_valid = false;
-static bool pin_agree_consumed = true;
+static struct {
+    uint8_t value[32];
+    uint8_t rp_hash[HASH_SZ];
+    uint64_t expires;
+    uint8_t protocol;
+    uint8_t permissions;
+    uint8_t failures;
+    bool bound;
+} token;
+static uint8_t pin_mismatches; /* three consecutive failures require power cycling */
+
+static struct agreement {
+    ecc_key key;
+    bool valid;
+} agreements[2];
+
+static void pin_clear_token(void)
+{
+    ForceZero(&token, sizeof(token));
+}
+
+static void pin_clear_agreement(unsigned protocol)
+{
+    struct agreement *a = &agreements[protocol - 1];
+    if (a->valid)
+        wc_ecc_free(&a->key);
+    ForceZero(a, sizeof(*a));
+}
 
 static void pin_state_reset(void)
 {
-    memset(&pin_store, 0, sizeof(pin_store));
+    ForceZero(&pin_store, sizeof(pin_store));
     pin_loaded = false;
-    pin_token_valid = false;
-    pin_auth_fails = 0;
-    ForceZero(pin_token, sizeof(pin_token));
-    /* pin_agree_key is a live wolfCrypt allocation: wc_ecc_free() it before
-     * dropping pin_agree_valid, which is what lets later paths free it
-     * exactly once. */
-    if (pin_agree_valid) {
-        wc_ecc_free(&pin_agree_key);
-        ForceZero(&pin_agree_key, sizeof(pin_agree_key));
-    }
-    pin_agree_valid = false;
-    pin_agree_consumed = true;
+    pin_mismatches = 0;
+    pin_clear_token();
+    pin_clear_agreement(1);
+    pin_clear_agreement(2);
     fidelio_flash_erase(FLASH_PIN_A_OFF, FLASH_SECTOR_SIZE);
     fidelio_flash_erase(FLASH_PIN_B_OFF, FLASH_SECTOR_SIZE);
     pin_cur_off = FLASH_PIN_B_OFF;
@@ -300,125 +314,129 @@ static void pin_state_save(void)
     pin_cur_off = target;
 }
 
-static int pin_reset_token(WC_RNG *rng)
+static bool pin_protocol_supported(uint64_t protocol)
 {
-    if (wc_RNG_GenerateBlock(rng, pin_token, sizeof(pin_token)) != 0) {
-        ForceZero(pin_token, sizeof(pin_token));
-        pin_token_valid = false;
+    return protocol == 1 || protocol == 2;
+}
+
+static unsigned pin_iv_len(unsigned protocol)
+{
+    return protocol == 2 ? 16 : 0;
+}
+
+static unsigned pin_auth_len(unsigned protocol)
+{
+    return protocol == 2 ? HASH_SZ : 16;
+}
+
+/* CTAP 2.1 section 6.5. Keep separate agreement keys for each protocol.
+ * Repeated getKeyAgreement calls (including hmac-secret) may overlap. */
+static int pin_generate_agreement_key(unsigned protocol, WC_RNG *rng)
+{
+    struct agreement *a = &agreements[protocol - 1];
+    if (a->valid)
+        return 0;
+    if (wc_ecc_init(&a->key) != 0)
+        return -1;
+    if (wc_ecc_make_key_ex(rng, ECC_SZ, &a->key, ECC_SECP256R1) != 0) {
+        wc_ecc_free(&a->key);
+        ForceZero(a, sizeof(*a));
         return -1;
     }
-    pin_token_valid = true;
-    pin_auth_fails = 0;
+    a->valid = true;
     return 0;
 }
 
-static int pin_generate_agreement_key(WC_RNG *rng)
-{
-    if (!pin_agree_valid) {
-        wc_ecc_init(&pin_agree_key);
-    } else {
-        wc_ecc_free(&pin_agree_key);
-        wc_ecc_init(&pin_agree_key);
-    }
-    if (wc_ecc_make_key_ex(rng, ECC_SZ, &pin_agree_key, ECC_SECP256R1) != 0) {
-        wc_ecc_free(&pin_agree_key);
-        pin_agree_valid = false;
-        return -1;
-    }
-    word32 qxlen = ECC_SZ, qylen = ECC_SZ;
-    if (wc_ecc_export_public_raw(&pin_agree_key, pin_agree_qx, &qxlen, pin_agree_qy, &qylen) != 0) {
-        wc_ecc_free(&pin_agree_key);
-        pin_agree_valid = false;
-        return -1;
-    }
-    pin_agree_valid = true;
-    pin_agree_consumed = false;
-    return 0;
-}
+struct pin_keys {
+    uint8_t mac[HASH_SZ];
+    uint8_t aes[HASH_SZ];
+};
 
-static int pin_shared_secret(const uint8_t *peer_x, const uint8_t *peer_y, uint8_t *secret_out)
+static int pin_shared_secret(unsigned protocol, const uint8_t *peer_x,
+                             const uint8_t *peer_y, struct pin_keys *keys)
 {
-    int ret;
+    static const byte salt[HASH_SZ] = {0};
+    static const byte mac_info[] = "CTAP2 HMAC key";
+    static const byte aes_info[] = "CTAP2 AES key";
     ecc_key peer;
-    uint8_t ecdh[ECC_SZ * 2];
-    word32 ecdh_len = sizeof(ecdh);
-    uint8_t ss[HASH_SZ];
+    uint8_t z[ECC_SZ];
+    word32 len = sizeof(z);
+    int ret = -1;
 
-    if (!pin_agree_valid)
+    if (!pin_protocol_supported(protocol) || !agreements[protocol - 1].valid ||
+        wc_ecc_init(&peer) != 0)
         return -1;
-    wc_ecc_init(&peer);
-    ret = wc_ecc_import_unsigned(&peer, peer_x, peer_y, NULL, ECC_SECP256R1);
-    if (ret != 0) {
-        wc_ecc_free(&peer);
-        return -1;
+    /* parse_cose_pubkey has already validated this point. */
+    if (wc_ecc_import_unsigned(&peer, peer_x, peer_y, NULL, ECC_SECP256R1) == 0 &&
+        wc_ecc_shared_secret(&agreements[protocol - 1].key, &peer, z, &len) == 0 &&
+        len == ECC_SZ) {
+        if (protocol == 1) {
+            ret = wc_Sha256Hash(z, len, keys->mac);
+            if (ret == 0)
+                memcpy(keys->aes, keys->mac, HASH_SZ);
+        } else {
+            ret = wc_HKDF(WC_SHA256, z, len, salt, sizeof(salt), mac_info,
+                          sizeof(mac_info) - 1, keys->mac, HASH_SZ);
+            if (ret == 0)
+                ret = wc_HKDF(WC_SHA256, z, len, salt, sizeof(salt), aes_info,
+                              sizeof(aes_info) - 1, keys->aes, HASH_SZ);
+        }
     }
-    ret = wc_ecc_shared_secret(&pin_agree_key, &peer, ecdh, &ecdh_len);
     wc_ecc_free(&peer);
-    if (ret != 0)
-        goto out;
-    /* Protocol 1: sharedSecret = SHA256(ECDH), used for both HMAC and AES keys */
-    if (wc_Sha256Hash(ecdh, ecdh_len, ss) != 0) {
-        ret = -1;
-        goto out;
-    }
-    memcpy(secret_out, ss, HASH_SZ);
-    memcpy(secret_out + HASH_SZ, ss, HASH_SZ);
-    ret = 0;
-
-out:
-    ForceZero(ecdh, sizeof(ecdh));
-    ForceZero(ss, sizeof(ss));
+    ForceZero(z, sizeof(z));
     return ret;
 }
 
-static int pin_encrypt(const uint8_t *key, const uint8_t *in, uint16_t in_len, uint8_t *out, uint16_t *out_len, WC_RNG *rng)
+/* Authenticate both fields in changePIN, including any IV prefixes. */
+static int pin_mac(const uint8_t *key, const uint8_t *data, word32 len,
+                   const uint8_t *suffix, word32 suffix_len, uint8_t *out)
+{
+    Hmac hmac;
+    int ret;
+    if (wc_HmacInit(&hmac, NULL, INVALID_DEVID) != 0)
+        return -1;
+    ret = wc_HmacSetKey(&hmac, WC_SHA256, key, HASH_SZ);
+    if (ret == 0)
+        ret = wc_HmacUpdate(&hmac, data, len);
+    if (ret == 0 && suffix_len)
+        ret = wc_HmacUpdate(&hmac, suffix, suffix_len);
+    if (ret == 0)
+        ret = wc_HmacFinal(&hmac, out);
+    wc_HmacFree(&hmac);
+    return ret;
+}
+
+/* len is the plaintext length. Callers validate input and output sizes
+ * including the protocol 2 IV before entering this helper. */
+static int pin_cbc(unsigned protocol, const struct pin_keys *keys, int direction,
+                   const uint8_t *in, uint8_t *out, word32 len, WC_RNG *rng)
 {
     Aes aes;
-    uint8_t iv[16];
+    uint8_t iv[16] = {0};
     int ret;
-    if (wc_RNG_GenerateBlock(rng, iv, sizeof(iv)) != 0)
-        return -1;
+    if (protocol == 2) {
+        if (direction == AES_ENCRYPTION) {
+            if (!rng || wc_RNG_GenerateBlock(rng, iv, sizeof(iv)) != 0)
+                return -1;
+            memcpy(out, iv, sizeof(iv));
+            out += sizeof(iv);
+        } else {
+            memcpy(iv, in, sizeof(iv));
+            in += sizeof(iv);
+        }
+    }
     ret = wc_AesInit(&aes, NULL, INVALID_DEVID);
     if (ret != 0)
         return ret;
-    ret = wc_AesSetKey(&aes, key, 32, iv, AES_ENCRYPTION);
-    if (ret != 0) {
-        wc_AesFree(&aes);
-        return ret;
+    ret = wc_AesSetKey(&aes, keys->aes, sizeof(keys->aes), iv, direction);
+    if (ret == 0) {
+        if (direction == AES_ENCRYPTION)
+            ret = wc_AesCbcEncrypt(&aes, out, in, len);
+        else
+            ret = wc_AesCbcDecrypt(&aes, out, in, len);
     }
-    memcpy(out, iv, sizeof(iv));
-    ret = wc_AesCbcEncrypt(&aes, out + sizeof(iv), in, in_len);
     wc_AesFree(&aes);
-    *out_len = (uint16_t)(sizeof(iv) + in_len);
     return ret;
-}
-
-static int pin_decrypt(const uint8_t *key, const uint8_t *in, uint16_t in_len, uint8_t *out, uint16_t *out_len)
-{
-    Aes aes;
-    uint8_t iv[16];
-    int ret;
-    if (in_len < sizeof(iv) || ((in_len - sizeof(iv)) % 16) != 0)
-        return -1;
-    memcpy(iv, in, sizeof(iv));
-    ret = wc_AesInit(&aes, NULL, INVALID_DEVID);
-    if (ret != 0)
-        return ret;
-    ret = wc_AesSetKey(&aes, key, 32, iv, AES_DECRYPTION);
-    if (ret != 0) {
-        wc_AesFree(&aes);
-        return ret;
-    }
-    ret = wc_AesCbcDecrypt(&aes, out, in + sizeof(iv), in_len - sizeof(iv));
-    wc_AesFree(&aes);
-    if (ret == 0 && out_len)
-        *out_len = (uint16_t)(in_len - sizeof(iv));
-    return ret;
-}
-
-static int pin_hash_plain(const uint8_t *pin, uint16_t pin_len, uint8_t *hash_out)
-{
-    return wc_Sha256Hash(pin, pin_len, hash_out);
 }
 
 /* Spend a retry BEFORE checking the guess, and persist it immediately.
@@ -447,54 +465,53 @@ static void pin_restore_retries(void)
     }
 }
 
-static int pin_require_for_op(const uint8_t *pin_auth, uint32_t pin_auth_len,
-                              const uint8_t *cdh, uint32_t cdh_len, bool require_pin, bool *verified)
+static int pin_require_for_op(unsigned protocol, const uint8_t *auth,
+                              uint32_t auth_len, const uint8_t *cdh,
+                              const uint8_t *rp_hash, unsigned permission,
+                              bool required, bool *verified)
 {
-    Hmac hmac;
     uint8_t mac[HASH_SZ];
+    bool ok;
+    *verified = false;
     pin_state_load();
-    if (pin_store.magic != FLASH_PIN_MAGIC) {
-        return 0; /* no PIN set */
+    /* CTAP 2.0 selection probe, before protocol or token validation. */
+    if (auth && auth_len == 0) {
+        if (!indicator_wait_for_button(0x20, 0x20, 0))
+            return CTAP2_ERR_USER_ACTION_TIMEOUT;
+        return pin_store.magic ? CTAP2_ERR_PIN_INVALID : CTAP2_ERR_PIN_NOT_SET;
     }
-    /* If UV not requested and no pinAuth provided, allow UV=0 path. */
-    if (!require_pin && (!pin_auth || pin_auth_len == 0)) {
-        if (verified) *verified = false;
-        return 0;
-    }
-    if (!pin_token_valid)
-        return CTAP2_ERR_PIN_REQUIRED;
-    /* Protocol 1 uses 16-byte pinAuth (truncated HMAC-SHA256); accept 32 and truncate. */
-    if (!pin_auth || (pin_auth_len != 16 && pin_auth_len != 32))
-        return CTAP2_ERR_PIN_REQUIRED;
-    if (wc_HmacInit(&hmac, NULL, 0) != 0)
+    if (!auth)
+        return required ? CTAP2_ERR_PIN_REQUIRED : CTAP2_ERR_SUCCESS;
+    if (!protocol)
+        return CTAP2_ERR_MISSING_PARAMETER;
+    if (!pin_protocol_supported(protocol))
+        return CTAP2_ERR_INVALID_PARAMETER;
+
+    if (time_us_64() >= token.expires)
+        pin_clear_token();
+    if (token.protocol != protocol || !(token.permissions & permission) ||
+        (token.bound && !ct_memeq(token.rp_hash, rp_hash, HASH_SZ)))
         return CTAP2_ERR_PIN_AUTH_INVALID;
-    if (wc_HmacSetKey(&hmac, SHA256, pin_token, sizeof(pin_token)) != 0) {
-        wc_HmacFree(&hmac);
-        return CTAP2_ERR_PIN_AUTH_INVALID;
-    }
-    wc_HmacUpdate(&hmac, cdh, cdh_len);
-    wc_HmacFinal(&hmac, mac);
-    wc_HmacFree(&hmac);
-    if (!ct_memeq(mac, pin_auth, 16)) {
-        ForceZero(mac, sizeof(mac));
-        /* This checks pinAuth against the pinToken, not the PIN, so it must
-         * NOT spend a persistent PIN retry: that counter guards PIN entry.
-         * CTAP2 instead drops the token after repeated failures, forcing the
-         * platform to prove the PIN again. Keeping the count in RAM also
-         * avoids two flash sector erases on every authenticated operation.
-         */
-        if (++pin_auth_fails >= PIN_AUTH_MAX_FAILS) {
-            pin_token_valid = false;
-            pin_auth_fails = 0;
-        }
-        return CTAP2_ERR_PIN_AUTH_INVALID;
-    }
+    ok = auth_len == pin_auth_len(protocol) &&
+         pin_mac(token.value, cdh, HASH_SZ, NULL, 0, mac) == 0 &&
+         ct_memeq(mac, auth, auth_len);
     ForceZero(mac, sizeof(mac));
-    pin_auth_fails = 0;
-    if (verified)
-        *verified = true;
+    if (!ok) {
+        /* Token verification is independent of persistent PIN retries. */
+        if (++token.failures >= PIN_AUTH_MAX_FAILS)
+            pin_clear_token();
+        return CTAP2_ERR_PIN_AUTH_INVALID;
+    }
+    /* Legacy getPinToken binds to the first successfully authorized RP. */
+    if (!token.bound) {
+        memcpy(token.rp_hash, rp_hash, HASH_SZ);
+        token.bound = true;
+    }
+    token.failures = 0;
+    *verified = true;
     return 0;
 }
+
 static int cred_tag(uint8_t alg_id, const uint8_t *rpIdHash,
                     const uint8_t *nonce, uint8_t *tag_out)
 {
@@ -508,44 +525,28 @@ static int cred_tag(uint8_t alg_id, const uint8_t *rpIdHash,
     if (ret != 0)
         return -1;
     ret = wc_HmacSetKey(&hmac, WC_SHA256, secret, WC_PUF_KEY_SZ);
-    if (ret == 0) {
-        wc_HmacUpdate(&hmac, &alg_id, 1);
-        wc_HmacUpdate(&hmac, rpIdHash, HASH_SZ);
-        wc_HmacUpdate(&hmac, nonce, NONCE_SZ);
+    if (ret == 0)
+        ret = wc_HmacUpdate(&hmac, &alg_id, 1);
+    if (ret == 0)
+        ret = wc_HmacUpdate(&hmac, rpIdHash, HASH_SZ);
+    if (ret == 0)
+        ret = wc_HmacUpdate(&hmac, nonce, NONCE_SZ);
+    if (ret == 0)
         ret = wc_HmacFinal(&hmac, tag_out);
-    }
     wc_HmacFree(&hmac);
     return (ret == 0) ? 0 : -1;
 }
 
-/* Validate a credential ID against this relying party and, if it checks out,
- * derive the key it names.
- */
-static int cred_open(const uint8_t *credId, uint16_t credIdLen,
-                     const uint8_t *rpIdHash, struct cred_key *key_out,
-                     const struct cred_alg **alg_out)
+/* Verify the RP binding before deriving a key or reporting an exclusion. */
+static const struct cred_alg *cred_check(const uint8_t *id, const uint8_t *rp_hash)
 {
-    const struct cred_alg *alg;
+    const struct cred_alg *alg = cred_alg_by_id(id[0] & ~CRED_HMAC_UV_SEPARATE);
     uint8_t tag[HASH_SZ];
-    int ok;
-
-    if (credIdLen != CRED_ID_LEN)
-        return -1;
-    alg = cred_alg_by_id(credId[0]);
-    if (alg == NULL)
-        return -1;
-    if (cred_tag(credId[0], rpIdHash, credId + 1, tag) != 0)
-        return -1;
-    ok = ct_memeq(tag, credId + 1 + NONCE_SZ, HASH_SZ);
+    if (!alg || cred_tag(id[0], rp_hash, id + 1, tag) != 0)
+        return NULL;
+    bool ok = ct_memeq(tag, id + 1 + NONCE_SZ, HASH_SZ);
     ForceZero(tag, sizeof(tag));
-    if (!ok)
-        return -1;
-    if (cred_alg_derive(alg, device_get_secret(), rpIdHash, credId + 1,
-                        key_out) != 0)
-        return -1;
-    if (alg_out)
-        *alg_out = alg;
-    return 0;
+    return ok ? alg : NULL;
 }
 
 /* hmac-secret's per-credential seed. Bound to the master secret rather than
@@ -553,11 +554,12 @@ static int cred_open(const uint8_t *credId, uint16_t credIdLen,
  * does not require the signing key to still be in scope.
  */
 static int derive_cred_random(const uint8_t *rpIdHash, const uint8_t *credId,
-                              uint16_t credIdLen, uint8_t *cred_random)
+                              bool verified, uint8_t *cred_random)
 {
     Hmac hmac;
     const uint8_t *secret = device_get_secret();
-    static const char label[] = "fidelio-hmac-secret";
+    const char *label = verified && (credId[0] & CRED_HMAC_UV_SEPARATE) ?
+                        "fidelio-hmac-secret-uv" : "fidelio-hmac-secret";
     int ret;
 
     if (secret == NULL)
@@ -565,17 +567,19 @@ static int derive_cred_random(const uint8_t *rpIdHash, const uint8_t *credId,
     if (wc_HmacInit(&hmac, NULL, 0) != 0)
         return -1;
     ret = wc_HmacSetKey(&hmac, WC_SHA256, secret, WC_PUF_KEY_SZ);
-    if (ret == 0) {
-        wc_HmacUpdate(&hmac, (const byte *)label, sizeof(label) - 1);
-        wc_HmacUpdate(&hmac, rpIdHash, HASH_SZ);
-        wc_HmacUpdate(&hmac, credId, credIdLen);
+    if (ret == 0)
+        ret = wc_HmacUpdate(&hmac, (const byte *)label, (word32)strlen(label));
+    if (ret == 0)
+        ret = wc_HmacUpdate(&hmac, rpIdHash, HASH_SZ);
+    if (ret == 0)
+        ret = wc_HmacUpdate(&hmac, credId, CRED_ID_LEN);
+    if (ret == 0)
         ret = wc_HmacFinal(&hmac, cred_random);
-    }
     wc_HmacFree(&hmac);
     return (ret == 0) ? 0 : -1;
 }
 
-static int build_credential_id(WC_RNG *rng, const struct cred_alg *alg,
+static int build_credential_id(WC_RNG *rng, const struct cred_alg *alg, bool hmac_secret,
                                const uint8_t *rpIdHash, uint8_t *credId,
                                uint16_t credIdCap, uint16_t *credIdLen)
 {
@@ -583,8 +587,8 @@ static int build_credential_id(WC_RNG *rng, const struct cred_alg *alg,
         return -1;
     if (wc_RNG_GenerateBlock(rng, credId + 1, NONCE_SZ) != 0)
         return -1;
-    credId[0] = alg->id;
-    if (cred_tag(alg->id, rpIdHash, credId + 1, credId + 1 + NONCE_SZ) != 0)
+    credId[0] = alg->id | (hmac_secret ? CRED_HMAC_UV_SEPARATE : 0);
+    if (cred_tag(credId[0], rpIdHash, credId + 1, credId + 1 + NONCE_SZ) != 0)
         return -1;
     *credIdLen = CRED_ID_LEN;
     return 0;
@@ -605,7 +609,7 @@ static int encode_cose_pubkey(WOLFCOSE_CBOR_CTX *c, ecc_key *ecc, int32_t alg)
     if (wc_CoseKey_SetEcc(&key, WOLFCOSE_CRV_P256, ecc) != WOLFCOSE_SUCCESS)
         return -1;
     key.alg = alg;
-    /* Both callers pass a key that still holds its private scalar, and
+    /* The agreement key still holds its private scalar, and
      * wc_CoseKey_SetEcc() sets hasPrivate for those. This serialiser is
      * public-key-only by contract, so ask wolfCOSE to omit -4:d rather than
      * let it reach a reply that goes out over USB.
@@ -745,21 +749,30 @@ out:
     return ret;
 }
 
+struct credential_list {
+    uint32_t count;
+    const uint8_t *ids[CRED_LIST_MAX];
+};
+
 struct mc_params {
     const uint8_t *clientDataHash;
     uint32_t cdh_len;
     const uint8_t *rp_id;
     uint32_t rp_id_len;
-    uint32_t alg_mask;   /* bitmap of (1u << CRED_ALG_*) the RP accepts */
+    const struct cred_alg *alg;
+    struct credential_list exclude;
+    bool enterprise;
     bool uv_required;
     const uint8_t *pin_auth;
     uint32_t pin_auth_len;
-    int pin_protocol;
+    unsigned pin_protocol;
     const uint8_t *user_handle;
     uint32_t user_handle_len;
     const uint8_t *user_name;
     uint32_t user_name_len;
     bool rk;
+    bool hmac_secret;
+    bool up;
 };
 
 struct ga_params {
@@ -768,17 +781,14 @@ struct ga_params {
     const uint8_t *rp_id;
     uint32_t rp_id_len;
     const uint8_t *cred_id;
-    uint32_t cred_id_len;
     bool uv_required;
     const uint8_t *pin_auth;
     uint32_t pin_auth_len;
-    int pin_protocol;
-    bool allow_rk;
-    const uint8_t *allow_list;
-    uint32_t allow_list_len;
-    uint32_t allow_count;
+    unsigned pin_protocol;
+    bool up;
+    bool rk_present;
+    struct credential_list allow;
     bool hmac_secret_requested;
-    bool hmac_secret_valid;
     uint8_t hs_platform_qx[ECC_SZ];
     uint8_t hs_platform_qy[ECC_SZ];
     bool hs_key_set;
@@ -786,7 +796,7 @@ struct ga_params {
     uint32_t hs_salt_enc_len;
     const uint8_t *hs_salt_auth;
     uint32_t hs_salt_auth_len;
-    int hs_pin_protocol;
+    unsigned hs_pin_protocol;
 };
 
 /* Map keys inside pubKeyCredParams and allowList entries may be encoded
@@ -796,14 +806,49 @@ struct ga_params {
  */
 #define LBL_TXT(s) (const uint8_t *)(s), (sizeof(s) - 1)
 
-/* Read a CBOR true/false into *out, leaving *out untouched for other types. */
+/* Keep pointers into the request. A nonempty allowList of foreign IDs
+ * must remain distinct from an absent or empty allowList. */
+static int parse_credential_list(WOLFCOSE_CBOR_CTX *c, struct credential_list *list)
+{
+    if (cbor_read_array(c, &list->count) != 0 || list->count > CRED_LIST_MAX)
+        return -1;
+    for (unsigned i = 0; i < list->count; i++) {
+        const uint8_t *id = NULL, *type = NULL;
+        uint32_t fields, id_len = 0, type_len = 0;
+        if (cbor_read_map(c, &fields) != 0)
+            return -1;
+        for (unsigned j = 0; j < fields; j++) {
+            WOLFCOSE_CBOR_LABEL key;
+            if (wc_CBOR_DecodeLabel(c, &key) != 0)
+                return -1;
+            if (wc_CBOR_LabelIsInt(&key, 1) ||
+                wc_CBOR_LabelIsText(&key, LBL_TXT("type"))) {
+                if (cbor_read_text(c, &type, &type_len) != 0)
+                    return -1;
+            } else if (wc_CBOR_LabelIsInt(&key, 2) ||
+                       wc_CBOR_LabelIsText(&key, LBL_TXT("id"))) {
+                if (cbor_read_bytes(c, &id, &id_len) != 0)
+                    return -1;
+            } else if (wc_CBOR_Skip(c) != 0)
+                return -1;
+        }
+        if (!type || !id)
+            return -1;
+        list->ids[i] = type_len == 10 && memcmp(type, "public-key", 10) == 0 &&
+                       id_len == CRED_ID_LEN ? id : NULL;
+    }
+    return 0;
+}
+
+/* Only CBOR booleans are valid option values. */
 static int cbor_read_bool(WOLFCOSE_CBOR_CTX *c, bool *out)
 {
     WOLFCOSE_CBOR_ITEM item;
     if (wc_CBOR_DecodeHead(c, &item) != WOLFCOSE_SUCCESS)
         return -1;
-    if (item.majorType == WOLFCOSE_CBOR_SIMPLE && item.val == 21)
-        *out = true;
+    if (item.majorType != WOLFCOSE_CBOR_SIMPLE || (item.val != 20 && item.val != 21))
+        return -1;
+    *out = item.val == 21;
     return 0;
 }
 
@@ -813,6 +858,7 @@ static int parse_makecred(const uint8_t *buf, uint16_t len, struct mc_params *ou
     uint32_t items;
 
     memset(out, 0, sizeof(*out));
+    out->up = true;
     wc_CBOR_DecoderInit(&c, buf, len);
     if (cbor_read_map(&c, &items) != 0)
         return -1;
@@ -873,8 +919,7 @@ static int parse_makecred(const uint8_t *buf, uint16_t len, struct mc_params *ou
                 for (uint32_t j = 0; j < acount; j++) {
                     uint32_t mitems;
                     bool type_ok = false;
-                    bool alg_ok = false;
-                    uint8_t cand = 0;
+                    const struct cred_alg *candidate = NULL;
                     if (cbor_read_map(&c, &mitems) != 0)
                         return -1;
                     for (uint32_t k = 0; k < mitems; k++) {
@@ -894,22 +939,36 @@ static int parse_makecred(const uint8_t *buf, uint16_t len, struct mc_params *ou
                             int64_t aval;
                             if (wc_CBOR_DecodeInt(&c, &aval) != WOLFCOSE_SUCCESS)
                                 return -1;
-                            {
-                                const struct cred_alg *a =
-                                    cred_alg_by_cose((int32_t)aval);
-                                if (a != NULL) {
-                                    alg_ok = true;
-                                    cand = a->id;
-                                }
-                            }
+                            if (aval >= INT32_MIN && aval <= INT32_MAX)
+                                candidate = cred_alg_by_cose((int32_t)aval);
                         } else if (wc_CBOR_Skip(&c) != WOLFCOSE_SUCCESS) {
                             return -1;
                         }
                     }
-                    /* Record every algorithm the RP will accept; the
-                     * strongest is chosen once the whole list is known. */
-                    if (type_ok && alg_ok && cand != 0)
-                        out->alg_mask |= (1u << cand);
+                    /* CTAP 2.1 selects the first supported entry in RP order. */
+                    if (type_ok && candidate && !out->alg)
+                        out->alg = candidate;
+                }
+                break;
+            }
+            case 5: /* excludeList */
+                if (parse_credential_list(&c, &out->exclude) != 0)
+                    return -1;
+                break;
+            case 6: { /* extensions */
+                uint32_t count;
+                if (cbor_read_map(&c, &count) != 0)
+                    return -1;
+                for (uint32_t j = 0; j < count; ++j) {
+                    const uint8_t *name;
+                    uint32_t n;
+                    if (cbor_read_text(&c, &name, &n) != 0)
+                        return -1;
+                    if (n == 11 && memcmp(name, "hmac-secret", n) == 0) {
+                        if (cbor_read_bool(&c, &out->hmac_secret) != 0)
+                            return -1;
+                    } else if (wc_CBOR_Skip(&c) != 0)
+                        return -1;
                 }
                 break;
             }
@@ -921,7 +980,10 @@ static int parse_makecred(const uint8_t *buf, uint16_t len, struct mc_params *ou
                     const uint8_t *tn; uint32_t tnlen;
                     if (cbor_read_text(&c, &tn, &tnlen) != 0)
                         return -1;
-                    if (tnlen == 2 && tn[0] == 'u' && tn[1] == 'v') {
+                    if (tnlen == 2 && memcmp(tn, "up", 2) == 0) {
+                        if (cbor_read_bool(&c, &out->up) != 0)
+                            return -1;
+                    } else if (tnlen == 2 && tn[0] == 'u' && tn[1] == 'v') {
                         if (cbor_read_bool(&c, &out->uv_required) != 0)
                             return -1;
                     } else if (tnlen == 2 && tn[0] == 'r' && tn[1] == 'k') {
@@ -941,9 +1003,16 @@ static int parse_makecred(const uint8_t *buf, uint16_t len, struct mc_params *ou
                 uint64_t v;
                 if (wc_CBOR_DecodeUint(&c, &v) != WOLFCOSE_SUCCESS)
                     return -1;
-                out->pin_protocol = (int)v;
+                if (v > UINT8_MAX)
+                    return -1;
+                out->pin_protocol = (unsigned)v;
                 break;
             }
+            case 10: /* Enterprise attestation is not supported. */
+                out->enterprise = true;
+                if (wc_CBOR_Skip(&c) != 0)
+                    return -1;
+                break;
             default:
                 if (wc_CBOR_Skip(&c) != WOLFCOSE_SUCCESS)
                     return -1;
@@ -955,9 +1024,9 @@ static int parse_makecred(const uint8_t *buf, uint16_t len, struct mc_params *ou
         return -1;
     if (!out->rp_id || out->rp_id_len == 0)
         return -1;
-    if (out->alg_mask == 0)
+    if (!out->user_handle || !out->user_handle_len || out->user_handle_len > CRED_STORE_USER_MAX)
         return -1;
-    return 0;
+    return c.idx == len ? 0 : -1;
 }
 
 static int parse_hmac_secret_input(const uint8_t *buf, size_t len, struct ga_params *out)
@@ -982,7 +1051,9 @@ static int parse_hmac_secret_input(const uint8_t *buf, size_t len, struct ga_par
             continue;
         }
 
-        /* Parse inner hmac-secret map */
+        /* Protocol 1 is the specified default when key 4 is omitted. */
+        out->hs_pin_protocol = 1;
+        out->hmac_secret_requested = true;
         if (cbor_read_map(&c, &iitems) != 0)
             return -1;
         for (uint32_t j = 0; j < iitems; j++) {
@@ -998,39 +1069,35 @@ static int parse_hmac_secret_input(const uint8_t *buf, size_t len, struct ga_par
                 if (parse_cose_pubkey(slice, slice_len, out->hs_platform_qx,
                                       out->hs_platform_qy) != 0)
                     return -1;
-                out->hmac_secret_requested = true;
                 out->hs_key_set = true;
             } else if (wc_CBOR_LabelIsInt(&ikey, 2) ||
                        wc_CBOR_LabelIsText(&ikey, LBL_TXT("saltEnc"))) {
                 if (cbor_read_bytes(&c, &out->hs_salt_enc, &out->hs_salt_enc_len) != 0)
                     return -1;
-                if (out->hs_salt_enc_len != 32 && out->hs_salt_enc_len != 64)
-                    return -1;
-                out->hmac_secret_requested = true;
             } else if (wc_CBOR_LabelIsInt(&ikey, 3) ||
                        wc_CBOR_LabelIsText(&ikey, LBL_TXT("saltAuth"))) {
                 if (cbor_read_bytes(&c, &out->hs_salt_auth, &out->hs_salt_auth_len) != 0)
                     return -1;
-                if (out->hs_salt_auth_len != 16)
-                    return -1;
-                out->hmac_secret_requested = true;
             } else if (wc_CBOR_LabelIsInt(&ikey, 4) ||
                        wc_CBOR_LabelIsText(&ikey, LBL_TXT("pinProtocol"))) {
                 uint64_t v;
                 if (wc_CBOR_DecodeUint(&c, &v) != WOLFCOSE_SUCCESS)
                     return -1;
-                out->hs_pin_protocol = (int)v;
-                out->hmac_secret_requested = true;
+                if (!pin_protocol_supported(v))
+                    return -1;
+                out->hs_pin_protocol = (unsigned)v;
             } else if (wc_CBOR_Skip(&c) != WOLFCOSE_SUCCESS) {
                 return -1;
             }
         }
     }
 
-    if (out->hmac_secret_requested &&
-        out->hs_key_set &&
-        out->hs_salt_enc && out->hs_salt_auth) {
-        out->hmac_secret_valid = true;
+    if (out->hmac_secret_requested) {
+        unsigned iv = pin_iv_len(out->hs_pin_protocol);
+        if (!out->hs_key_set || !out->hs_salt_enc || !out->hs_salt_auth ||
+            (out->hs_salt_enc_len != 32 + iv && out->hs_salt_enc_len != 64 + iv) ||
+            out->hs_salt_auth_len != pin_auth_len(out->hs_pin_protocol))
+            return -1;
     }
     return 0;
 }
@@ -1040,6 +1107,7 @@ static int parse_getassert(const uint8_t *buf, uint16_t len, struct ga_params *o
     WOLFCOSE_CBOR_CTX c;
     uint32_t items;
     memset(out, 0, sizeof(*out));
+    out->up = true;
 
     wc_CBOR_DecoderInit(&c, buf, len);
     if (cbor_read_map(&c, &items) != 0)
@@ -1059,29 +1127,10 @@ static int parse_getassert(const uint8_t *buf, uint16_t len, struct ga_params *o
                 if (cbor_read_bytes(&c, &out->clientDataHash, &out->cdh_len) != 0)
                     return -1;
                 break;
-            case 3: { /* allowList */
-                uint32_t acount;
-                size_t start;
-                if (cbor_read_array(&c, &acount) != 0)
+            case 3: /* allowList */
+                if (parse_credential_list(&c, &out->allow) != 0)
                     return -1;
-                if (acount == 0) {
-                    out->allow_rk = true;
-                    out->allow_list = NULL;
-                    out->allow_list_len = 0;
-                    out->allow_count = 0;
-                    break;
-                }
-                /* Record the raw array body for the later credential scan. */
-                start = c.idx;
-                out->allow_list = c.cbuf + start;
-                out->allow_count = acount;
-                for (uint32_t j = 0; j < acount; j++) {
-                    if (wc_CBOR_Skip(&c) != WOLFCOSE_SUCCESS)
-                        return -1;
-                }
-                out->allow_list_len = (uint32_t)(c.idx - start);
                 break;
-            }
             case 4: { /* extensions */
                 const uint8_t *slice; size_t slice_len;
                 if (wc_CBOR_SkipItem(&c, &slice, &slice_len) != WOLFCOSE_SUCCESS)
@@ -1098,8 +1147,15 @@ static int parse_getassert(const uint8_t *buf, uint16_t len, struct ga_params *o
                     const uint8_t *tn; uint32_t tnlen;
                     if (cbor_read_text(&c, &tn, &tnlen) != 0)
                         return -1;
-                    if (tnlen == 2 && tn[0] == 'u' && tn[1] == 'v') {
+                    if (tnlen == 2 && memcmp(tn, "up", 2) == 0) {
+                        if (cbor_read_bool(&c, &out->up) != 0)
+                            return -1;
+                    } else if (tnlen == 2 && tn[0] == 'u' && tn[1] == 'v') {
                         if (cbor_read_bool(&c, &out->uv_required) != 0)
+                            return -1;
+                    } else if (tnlen == 2 && memcmp(tn, "rk", 2) == 0) {
+                        out->rk_present = true;
+                        if (wc_CBOR_Skip(&c) != 0)
                             return -1;
                     } else if (wc_CBOR_Skip(&c) != WOLFCOSE_SUCCESS) {
                         return -1;
@@ -1115,7 +1171,9 @@ static int parse_getassert(const uint8_t *buf, uint16_t len, struct ga_params *o
                 uint64_t v;
                 if (wc_CBOR_DecodeUint(&c, &v) != WOLFCOSE_SUCCESS)
                     return -1;
-                out->pin_protocol = (int)v;
+                if (v > UINT8_MAX)
+                    return -1;
+                out->pin_protocol = (unsigned)v;
                 break;
             }
             default:
@@ -1129,15 +1187,11 @@ static int parse_getassert(const uint8_t *buf, uint16_t len, struct ga_params *o
         return -1;
     if (!out->rp_id || out->rp_id_len == 0)
         return -1;
-    if (out->hs_pin_protocol != 0 && out->hs_pin_protocol != CTAP2_PIN_PROTOCOL_SUPPORTED)
-        return -1;
-    if (out->hmac_secret_requested && !out->hmac_secret_valid)
-        return -1;
     /* An absent allowList is not an error: it is how a relying party asks
      * for a discoverable credential. Only an explicitly present but
      * unparseable list is a problem, and that is caught above.
      */
-    return 0;
+    return c.idx == len ? 0 : -1;
 }
 
 /* WebAuthn signature counter: always zero.
@@ -1192,16 +1246,14 @@ static int ctap2_write_getinfo(uint8_t *reply, uint16_t reply_max, uint16_t *rep
     wc_CBOR_EncoderInit(&c, reply + 1, (size_t)(reply_max - 1));
     reply[0] = CTAP2_ERR_SUCCESS;
 
-    /* Map entries: versions, extensions, aaguid, options, maxMsgSize, pinProtocols,
-     * maxCredentialCountInList, maxCredentialIdLength, algorithms
-     */
-    if (wc_CBOR_EncodeMapStart(&c, 9) != 0) return -1;
+    /* Keys 1 through 10, including USB transport and algorithms. */
+    if (wc_CBOR_EncodeMapStart(&c, 10) != 0) return -1;
 
-    /* 1: versions */
     if (wc_CBOR_EncodeUint(&c, 1) != 0) return -1;
-    if (wc_CBOR_EncodeArrayStart(&c, 1) != 0) return -1;
+    if (wc_CBOR_EncodeArrayStart(&c, 3) != 0) return -1;
+    if (cbor_put_text(&c, "U2F_V2") != 0) return -1;
     if (cbor_put_text(&c, "FIDO_2_0") != 0) return -1;
-    //if (cbor_put_text(&c, "U2F_V2") != 0) return -1;
+    if (cbor_put_text(&c, "FIDO_2_1") != 0) return -1;
 
     /* 2: extensions */
     if (wc_CBOR_EncodeUint(&c, 2) != 0) return -1;
@@ -1214,13 +1266,11 @@ static int ctap2_write_getinfo(uint8_t *reply, uint16_t reply_max, uint16_t *rep
 
     /* 4: options map */
     if (wc_CBOR_EncodeUint(&c, 4) != 0) return -1;
-    if (wc_CBOR_EncodeMapStart(&c, 4) != 0) return -1;
+    if (wc_CBOR_EncodeMapStart(&c, 5) != 0) return -1;
     if (cbor_put_text(&c, "rk") != 0) return -1;
     if (cbor_put_bool(&c, true) != 0) return -1;
     if (cbor_put_text(&c, "up") != 0) return -1;
     if (cbor_put_bool(&c, true) != 0) return -1;
-    if (cbor_put_text(&c, "uv") != 0) return -1;
-    if (cbor_put_bool(&c, false) != 0) return -1;
     /* CTAP2: true means a PIN is currently set, false means supported but
      * not yet configured. Reporting true unconditionally leaves a platform
      * unable to tell whether it should prompt for PIN enrollment. */
@@ -1228,22 +1278,32 @@ static int ctap2_write_getinfo(uint8_t *reply, uint16_t reply_max, uint16_t *rep
     if (cbor_put_text(&c, "clientPin") != 0) return -1;
     if (cbor_put_bool(&c, pin_store.magic == FLASH_PIN_MAGIC) != 0) return -1;
 
+    if (cbor_put_text(&c, "pinUvAuthToken") != 0) return -1;
+    if (cbor_put_bool(&c, true) != 0) return -1;
+    if (cbor_put_text(&c, "makeCredUvNotRqd") != 0) return -1;
+    if (cbor_put_bool(&c, true) != 0) return -1;
+
     /* 5: maxMsgSize */
     if (wc_CBOR_EncodeUint(&c, 5) != 0) return -1;
     if (wc_CBOR_EncodeUint(&c, CTAP2_MAX_MSG_SIZE) != 0) return -1;
 
-    /* 6: pinProtocols */
+    /* 6: pinUvAuthProtocols, preferred first */
     if (wc_CBOR_EncodeUint(&c, 6) != 0) return -1;
-    if (wc_CBOR_EncodeArrayStart(&c, 1) != 0) return -1;
-    if (wc_CBOR_EncodeUint(&c, CTAP2_PIN_PROTOCOL_SUPPORTED) != 0) return -1;
+    if (wc_CBOR_EncodeArrayStart(&c, 2) != 0) return -1;
+    if (wc_CBOR_EncodeUint(&c, 2) != 0) return -1;
+    if (wc_CBOR_EncodeUint(&c, 1) != 0) return -1;
 
     /* 7: maxCredentialCountInList */
     if (wc_CBOR_EncodeUint(&c, 7) != 0) return -1;
-    if (wc_CBOR_EncodeUint(&c, 8) != 0) return -1;
+    if (wc_CBOR_EncodeUint(&c, CRED_LIST_MAX) != 0) return -1;
 
     /* 8: maxCredentialIdLength */
     if (wc_CBOR_EncodeUint(&c, 8) != 0) return -1;
     if (wc_CBOR_EncodeUint(&c, CRED_ID_LEN) != 0) return -1;
+
+    if (wc_CBOR_EncodeUint(&c, 9) != 0) return -1;
+    if (wc_CBOR_EncodeArrayStart(&c, 1) != 0) return -1;
+    if (cbor_put_text(&c, "usb") != 0) return -1;
 
     /* 0x0A: algorithms, in Fidelio's order of preference (strongest first),
      * each as a PublicKeyCredentialParameters map. A relying party that
@@ -1299,47 +1359,35 @@ static int ctap2_make_credential(const uint8_t *payload, uint16_t payload_len,
         return 0;
     }
 
-    if (params.pin_protocol && params.pin_protocol != CTAP2_PIN_PROTOCOL_SUPPORTED) {
-        reply[0] = CTAP2_ERR_INVALID_CBOR;
-        *reply_len = 1;
-        return 0;
-    }
-
+    if (!params.up)
+        return write_error(CTAP2_ERR_INVALID_OPTION, reply, reply_len);
     pin_state_load();
-    if (params.uv_required && pin_store.magic != FLASH_PIN_MAGIC) {
-        reply[0] = CTAP2_ERR_PIN_NOT_SET;
-        *reply_len = 1;
-        return 0;
-    }
+    if (params.uv_required && !params.pin_auth)
+        return write_error(CTAP2_ERR_INVALID_OPTION, reply, reply_len);
+    if (wc_Sha256Hash(params.rp_id, params.rp_id_len, rpIdHash) != 0)
+        return write_error(CTAP2_ERR_OTHER, reply, reply_len);
+    bool pin_verified;
+    int pin_status = pin_require_for_op(params.pin_protocol, params.pin_auth,
+                                        params.pin_auth_len, params.clientDataHash,
+                                        rpIdHash, PIN_PERMISSION_MC,
+                                        params.rk && pin_store.magic, &pin_verified);
+    if (pin_status)
+        return write_error(pin_status, reply, reply_len);
 
-    bool pin_verified = false;
-    bool require_pin = params.uv_required || (params.pin_auth && params.pin_auth_len > 0);
-    int pin_needed = pin_require_for_op(params.pin_auth, params.pin_auth_len,
-                                        params.clientDataHash, params.cdh_len,
-                                        require_pin, &pin_verified);
-    if (pin_needed != 0) {
-        reply[0] = (uint8_t)pin_needed;
-        *reply_len = 1;
-        return 0;
+    if (params.enterprise)
+        return write_error(CTAP2_ERR_INVALID_PARAMETER, reply, reply_len);
+    alg = params.alg;
+    if (!alg)
+        return write_error(CTAP2_ERR_UNSUPPORTED_ALGORITHM, reply, reply_len);
+    for (unsigned i = 0; i < params.exclude.count; ++i) {
+        const uint8_t *id = params.exclude.ids[i];
+        if (id && cred_check(id, rpIdHash)) {
+            /* CTAP requires a presence test before disclosing a match. */
+            if (indicator_wait_for_button(0, 0x20, 0))
+                pin_clear_token();
+            return write_error(CTAP2_ERR_CREDENTIAL_EXCLUDED, reply, reply_len);
+        }
     }
-
-    /* Pick the strongest algorithm the relying party is willing to accept.
-     * WebAuthn states pubKeyCredParams in the RP's order of preference; this
-     * deliberately overrides that in favour of the strongest mutually
-     * supported option, which on this hardware also happens to be affordable
-     * (ML-DSA-87 derive+sign worst case 513 ms at 125 MHz).
-     */
-    alg = cred_alg_best(params.alg_mask);
-    if (alg == NULL) {
-        reply[0] = CTAP2_ERR_UNSUPPORTED_ALGORITHM;
-        *reply_len = 1;
-        return 0;
-    }
-
-    wc_InitSha256(&sha);
-    wc_Sha256Update(&sha, params.rp_id, params.rp_id_len);
-    wc_Sha256Final(&sha, rpIdHash);
-    wc_Sha256Free(&sha);
 
     /* Require user presence */
     if (!indicator_wait_for_button(0x0, 0x20, 0)) {
@@ -1348,29 +1396,23 @@ static int ctap2_make_credential(const uint8_t *payload, uint16_t payload_len,
         return 0;
     }
 
+    pin_clear_token();
     if (wc_InitRng(&rng) != 0) {
         reply[0] = CTAP2_ERR_INVALID_COMMAND;
         *reply_len = 1;
         return 0;
     }
 
-    if (build_credential_id(&rng, alg, rpIdHash, credId, sizeof(credId),
-                            &credIdLen) != 0) {
+    if (build_credential_id(&rng, alg, params.hmac_secret, rpIdHash,
+                            credId, sizeof(credId), &credIdLen) != 0) {
         wc_FreeRng(&rng);
         reply[0] = CTAP2_ERR_INVALID_COMMAND;
         *reply_len = 1;
         return 0;
     }
 
-    /* Per-device attestation key and certificate, both derived from the PUF
-     * secret (src/att.c). att_key_init() initialises cert_ecc itself and
-     * leaves it zeroed on failure, which is safe to free in cleanup. */
-    if (att_key_init(&cert_ecc) != 0) {
-        ret = -1; goto cleanup;
-    }
-    /* Before the rk block: a cert failure must not leave an orphaned
-     * discoverable credential in the vault. */
-    if (att_cert_get(&rng, &att_der, &att_der_len) != 0) {
+    /* Generate the certificate before committing a discoverable credential. */
+    if (att_create(&rng, &cert_ecc, rpIdHash, credId + 1, &att_der, &att_der_len) != 0) {
         ret = -1; goto cleanup;
     }
     if (cred_alg_derive(alg, device_get_secret(), rpIdHash, credId + 1,
@@ -1378,38 +1420,7 @@ static int ctap2_make_credential(const uint8_t *payload, uint16_t payload_len,
         ret = -1; goto cleanup;
     }
 
-    if (params.rk) {
-        /* Discoverable credential: the relying party will later ask for it
-         * without supplying a credential ID, so the mapping has to be kept.
-         * It goes into the sealed vault, never plaintext flash. */
-        struct cred_record rec;
-        memset(&rec, 0, sizeof(rec));
-        memcpy(rec.rp_id_hash, rpIdHash, HASH_SZ);
-        memcpy(rec.cred_id, credId, credIdLen);
-        rec.cred_id_len = (uint8_t)credIdLen;
-        if (params.user_handle && params.user_handle_len > 0 &&
-            params.user_handle_len <= sizeof(rec.user_id)) {
-            memcpy(rec.user_id, params.user_handle, params.user_handle_len);
-            rec.user_id_len = (uint8_t)params.user_handle_len;
-        }
-        if (params.user_name && params.user_name_len > 0) {
-            uint32_t n = params.user_name_len;
-            if (n > CRED_STORE_NAME_MAX)
-                n = CRED_STORE_NAME_MAX;
-            memcpy(rec.user_name, params.user_name, n);
-            rec.user_name[n] = '\0';
-        }
-        if (cred_store_put(&rec) != 0) {
-            ForceZero(&rec, sizeof(rec));
-            ret = CTAP2_ERR_KEY_STORE_FULL; goto cleanup;
-        }
-        ForceZero(&rec, sizeof(rec));
-    }
-
     uint8_t flags = 0x41;
-    /* From the verified state, as getAssertion does. The old pin_auth_len == 16
-     * test dropped the UV bit for a pinAuth that pin_require_for_op() had
-     * verified at 32 bytes. */
     if (pin_verified)
         flags |= 0x04;
 
@@ -1418,19 +1429,32 @@ static int ctap2_make_credential(const uint8_t *payload, uint16_t payload_len,
         ret = -1; goto cleanup;
     }
 
-    wc_InitSha256(&sha);
-    wc_Sha256Update(&sha, authData, authDataLen);
-    wc_Sha256Update(&sha, params.clientDataHash, params.cdh_len);
-    wc_Sha256Final(&sha, digest);
+    if (params.hmac_secret) {
+        WOLFCOSE_CBOR_CTX ext;
+        wc_CBOR_EncoderInit(&ext, authData + authDataLen, sizeof(authData) - authDataLen);
+        if (wc_CBOR_EncodeMapStart(&ext, 1) != 0 ||
+            cbor_put_text(&ext, "hmac-secret") != 0 || cbor_put_bool(&ext, true) != 0) {
+            ret = -1; goto cleanup;
+        }
+        authData[HASH_SZ] |= 0x80; /* ED */
+        authDataLen += (uint16_t)ext.idx;
+    }
 
-    siglen = (word32)wc_ecc_sig_size(&cert_ecc);
-    ret = wc_ecc_sign_hash(digest, HASH_SZ, signature, &siglen, &rng, &cert_ecc);
+    ret = wc_InitSha256(&sha);
+    if (ret != 0)
+        goto cleanup;
+    ret = wc_Sha256Update(&sha, authData, authDataLen);
+    if (ret == 0)
+        ret = wc_Sha256Update(&sha, params.clientDataHash, params.cdh_len);
+    if (ret == 0)
+        ret = wc_Sha256Final(&sha, digest);
     wc_Sha256Free(&sha);
     if (ret != 0)
         goto cleanup;
 
-    /* No signature counter to advance (see CTAP2_SIGN_COUNT), which also
-     * keeps makeCredential off the flash entirely. */
+    ret = wc_ecc_sign_hash(digest, HASH_SZ, signature, &siglen, &rng, &cert_ecc);
+    if (ret != 0)
+        goto cleanup;
 
     /* Build response */
     WOLFCOSE_CBOR_CTX c;
@@ -1451,6 +1475,31 @@ static int ctap2_make_credential(const uint8_t *payload, uint16_t payload_len,
     if (wc_CBOR_EncodeArrayStart(&c, 1) != 0) { ret = -1; goto cleanup; }
     if (wc_CBOR_EncodeBstr(&c, att_der, att_der_len) != 0) { ret = -1; goto cleanup; }
 
+    if (params.rk) {
+        /* Discoverable credential: the relying party will later ask for it
+         * without supplying a credential ID, so the mapping has to be kept.
+         * It goes into the sealed vault, never plaintext flash. */
+        struct cred_record rec;
+        memset(&rec, 0, sizeof(rec));
+        memcpy(rec.rp_id_hash, rpIdHash, HASH_SZ);
+        memcpy(rec.cred_id, credId, credIdLen);
+        rec.cred_id_len = (uint8_t)credIdLen;
+        memcpy(rec.user_id, params.user_handle, params.user_handle_len);
+        rec.user_id_len = (uint8_t)params.user_handle_len;
+        if (params.user_name && params.user_name_len > 0) {
+            uint32_t n = params.user_name_len;
+            if (n > CRED_STORE_NAME_MAX)
+                n = CRED_STORE_NAME_MAX;
+            memcpy(rec.user_name, params.user_name, n);
+            rec.user_name[n] = '\0';
+        }
+        if (cred_store_put(&rec) != 0) {
+            ForceZero(&rec, sizeof(rec));
+            ret = CTAP2_ERR_KEY_STORE_FULL; goto cleanup;
+        }
+        ForceZero(&rec, sizeof(rec));
+    }
+
     *reply_len = (uint16_t)(c.idx + 1);
     ret = 0;
 
@@ -1458,13 +1507,57 @@ cleanup:
     wc_FreeRng(&rng);
     cred_key_free(&user_key);
     wc_ecc_free(&cert_ecc);
+    ForceZero(&cert_ecc, sizeof(cert_ecc));
     ForceZero(digest, sizeof(digest));
     if (ret != 0) {
-        reply[0] = CTAP2_ERR_INVALID_COMMAND;
+        reply[0] = ret == CTAP2_ERR_KEY_STORE_FULL ? CTAP2_ERR_KEY_STORE_FULL : CTAP2_ERR_OTHER;
         *reply_len = 1;
         return 0;
     }
     return 0;
+}
+
+/* hmac-secret uses the protocol selected in the extension itself, which
+ * can differ from the one used to authorize the assertion. */
+static int hmac_secret_output(const struct ga_params *p, const uint8_t *rp_hash,
+                              bool verified,
+                              WC_RNG *rng, uint8_t *out, size_t cap, uint16_t *len)
+{
+    struct pin_keys keys;
+    uint8_t salts[64], result[64], enc[80], mac[HASH_SZ], random[HASH_SZ];
+    unsigned protocol = p->hs_pin_protocol;
+    unsigned plain_len = p->hs_salt_enc_len - pin_iv_len(protocol);
+    WOLFCOSE_CBOR_CTX c;
+    int status = CTAP2_ERR_PIN_AUTH_INVALID;
+
+    if (pin_shared_secret(protocol, p->hs_platform_qx, p->hs_platform_qy, &keys) != 0 ||
+        pin_mac(keys.mac, p->hs_salt_enc, p->hs_salt_enc_len, NULL, 0, mac) != 0 ||
+        !ct_memeq(mac, p->hs_salt_auth, pin_auth_len(protocol)) ||
+        pin_cbc(protocol, &keys, AES_DECRYPTION, p->hs_salt_enc, salts,
+                plain_len, NULL) != 0)
+        goto done;
+    status = CTAP2_ERR_OTHER;
+    if (derive_cred_random(rp_hash, p->cred_id, verified, random) != 0)
+        goto done;
+    for (unsigned i = 0; i < plain_len; i += HASH_SZ)
+        if (pin_mac(random, salts + i, HASH_SZ, NULL, 0, result + i) != 0)
+            goto done;
+    if (pin_cbc(protocol, &keys, AES_ENCRYPTION, result, enc, plain_len, rng) != 0)
+        goto done;
+    wc_CBOR_EncoderInit(&c, out, cap);
+    if (wc_CBOR_EncodeMapStart(&c, 1) != 0 ||
+        cbor_put_text(&c, "hmac-secret") != 0 ||
+        wc_CBOR_EncodeBstr(&c, enc, p->hs_salt_enc_len) != 0)
+        goto done;
+    *len = (uint16_t)c.idx;
+    status = CTAP2_ERR_SUCCESS;
+done:
+    ForceZero(&keys, sizeof(keys));
+    ForceZero(salts, sizeof(salts));
+    ForceZero(result, sizeof(result));
+    ForceZero(mac, sizeof(mac));
+    ForceZero(random, sizeof(random));
+    return status;
 }
 
 static int ctap2_get_assertion(const uint8_t *payload, uint16_t payload_len,
@@ -1480,7 +1573,6 @@ static int ctap2_get_assertion(const uint8_t *payload, uint16_t payload_len,
     static uint8_t sigbuf[CRED_SIG_MAX];
     static uint8_t signed_msg[CRED_PUB_MAX + 320];
     uint16_t siglen = sizeof(sigbuf);
-    wc_Sha256 sha;
     WC_RNG rng;
     int ret = 0;
 
@@ -1491,228 +1583,69 @@ static int ctap2_get_assertion(const uint8_t *payload, uint16_t payload_len,
         *reply_len = 1;
         return 0;
     }
-    if (params.pin_protocol && params.pin_protocol != CTAP2_PIN_PROTOCOL_SUPPORTED) {
-        reply[0] = CTAP2_ERR_INVALID_CBOR;
-        *reply_len = 1;
-        return 0;
-    }
+    if (params.rk_present || (!params.up && params.hmac_secret_requested))
+        return write_error(CTAP2_ERR_UNSUPPORTED_OPTION, reply, reply_len);
+    if (params.uv_required && !params.pin_auth)
+        return write_error(CTAP2_ERR_INVALID_OPTION, reply, reply_len);
+    if (wc_Sha256Hash(params.rp_id, params.rp_id_len, rpIdHash) != 0)
+        return write_error(CTAP2_ERR_OTHER, reply, reply_len);
+    bool pin_verified;
+    int pin_status = pin_require_for_op(params.pin_protocol, params.pin_auth,
+                                        params.pin_auth_len, params.clientDataHash,
+                                        rpIdHash, PIN_PERMISSION_GA,
+                                        false, &pin_verified);
+    if (pin_status)
+        return write_error(pin_status, reply, reply_len);
 
-    pin_state_load();
-    if (params.uv_required && pin_store.magic != FLASH_PIN_MAGIC) {
-        reply[0] = CTAP2_ERR_PIN_NOT_SET;
-        *reply_len = 1;
-        return 0;
-    }
-
-    bool pin_verified = false;
-    bool require_pin = params.uv_required || (params.pin_auth && params.pin_auth_len > 0);
-    int pin_needed = pin_require_for_op(params.pin_auth, params.pin_auth_len,
-                                        params.clientDataHash, params.cdh_len,
-                                        require_pin, &pin_verified);
-    if (pin_needed != 0) {
-        reply[0] = (uint8_t)pin_needed;
-        *reply_len = 1;
-        return 0;
-    }
-
-    wc_InitSha256(&sha);
-    wc_Sha256Update(&sha, params.rp_id, params.rp_id_len);
-    wc_Sha256Final(&sha, rpIdHash);
-    wc_Sha256Free(&sha);
-
-    /* Walk allowList entries until a matching handle is found. */
-    uint32_t allow_off = 0;
-    bool found = false;
+    const struct cred_alg *alg = NULL;
     const struct cred_record *disc = NULL;
-    unsigned disc_count = 0;
-
-    /* No allowList: the relying party expects the authenticator to discover
-     * the credential itself. That is the whole point of a resident key, and
-     * the only case where Fidelio needs stored state. */
-    if (params.allow_rk || (params.allow_list_len == 0 && !params.cred_id)) {
-        disc_count = cred_store_count(rpIdHash);
+    if (params.allow.count == 0) {
+        /* Silent preflight is limited to credentials the client already
+         * names. Never return a discoverable user handle without a touch. */
+        if (!params.up)
+            return write_error(CTAP2_ERR_UNSUPPORTED_OPTION, reply, reply_len);
         disc = cred_store_get(rpIdHash, 0);
-        if (disc != NULL) {
-            if (cred_open(disc->cred_id, disc->cred_id_len, rpIdHash,
-                          &user_key, NULL) == 0) {
-                params.cred_id = disc->cred_id;
-                params.cred_id_len = disc->cred_id_len;
-                found = true;
-            }
+        if (disc && disc->cred_id_len == CRED_ID_LEN) {
+            params.cred_id = disc->cred_id;
+            alg = cred_check(params.cred_id, rpIdHash);
         }
-        if (!found) {
-            reply[0] = CTAP2_ERR_NO_CREDENTIALS;
-            *reply_len = 1;
-            return 0;
+    } else {
+        for (unsigned i = 0; i < params.allow.count && !alg; ++i) {
+            params.cred_id = params.allow.ids[i];
+            if (params.cred_id)
+                alg = cred_check(params.cred_id, rpIdHash);
         }
     }
-    if (!found)
-    do {
-        const uint8_t *cid = params.cred_id;
-        uint32_t cid_len = params.cred_id_len;
-        if (params.allow_list_len > 0 && params.allow_list) {
-            /* iterate over allowList */
-            if (allow_off >= params.allow_list_len) {
-                break;
-            }
-            /* Parse next descriptor */
-            WOLFCOSE_CBOR_CTX ac;
-            uint32_t mitems;
-            const uint8_t *desc_id = NULL; uint32_t desc_id_len = 0;
-            bool desc_ok = true;
+    if (!alg)
+        return write_error(CTAP2_ERR_NO_CREDENTIALS, reply, reply_len);
+    if (cred_alg_derive(alg, device_get_secret(), rpIdHash, params.cred_id + 1,
+                        &user_key) != 0)
+        return write_error(CTAP2_ERR_OTHER, reply, reply_len);
 
-            wc_CBOR_DecoderInit(&ac, params.allow_list + allow_off,
-                                params.allow_list_len - allow_off);
-            if (cbor_read_map(&ac, &mitems) != 0)
-                break;
-            for (uint32_t j = 0; j < mitems; j++) {
-                WOLFCOSE_CBOR_LABEL mkey;
-                if (wc_CBOR_DecodeLabel(&ac, &mkey) != WOLFCOSE_SUCCESS) {
-                    desc_ok = false;
-                    break;
-                }
-                if (wc_CBOR_LabelIsInt(&mkey, 1) ||
-                    wc_CBOR_LabelIsText(&mkey, LBL_TXT("type"))) {
-                    const uint8_t *tv; uint32_t tvlen;
-                    if (cbor_read_text(&ac, &tv, &tvlen) != 0) {
-                        desc_ok = false;
-                        break;
-                    }
-                } else if (wc_CBOR_LabelIsInt(&mkey, 2) ||
-                           wc_CBOR_LabelIsText(&mkey, LBL_TXT("id"))) {
-                    if (cbor_read_bytes(&ac, &desc_id, &desc_id_len) != 0) {
-                        desc_ok = false;
-                        break;
-                    }
-                } else if (wc_CBOR_Skip(&ac) != WOLFCOSE_SUCCESS) {
-                    desc_ok = false;
-                    break;
-                }
-            }
-            /* Advance past whatever was consumed; a malformed descriptor
-             * ends the scan rather than looping on the same offset. */
-            allow_off += (uint32_t)ac.idx;
-            if (!desc_ok || ac.idx == 0)
-                break;
-            if (desc_id && desc_id_len > 0) {
-                cid = desc_id;
-                cid_len = desc_id_len;
-            } else {
-                continue;
-            }
-        }
-
-        if (cid_len != CRED_ID_LEN) {
-            continue;
-        }
-        /* Authenticates the credential ID and derives its key in one step;
-         * a forged or foreign ID is rejected before any keygen runs. */
-        if (cred_open(cid, (uint16_t)cid_len, rpIdHash, &user_key, NULL) != 0)
-            continue;
-        /* found matching cred */
-        params.cred_id = cid;
-        params.cred_id_len = cid_len;
-        found = true;
-        break;
-    } while (params.allow_list_len > 0 && allow_off < params.allow_list_len);
-
-    if (!found) {
-        reply[0] = CTAP2_ERR_NO_CREDENTIALS;
-        *reply_len = 1;
-        return 0;
-    }
-
-    /* Require user presence */
-    if (!indicator_wait_for_button(0, 0, 0x20)) {
+    /* Silent preflight leaves the signed UP bit clear. */
+    if (params.up && !indicator_wait_for_button(0, 0, 0x20)) {
         cred_key_free(&user_key);
         reply[0] = CTAP2_ERR_USER_ACTION_TIMEOUT;
         *reply_len = 1;
         return 0;
     }
 
+    if (params.up)
+        pin_clear_token();
     if (wc_InitRng(&rng) != 0) {
-        reply[0] = CTAP2_ERR_INVALID_COMMAND;
-        *reply_len = 1;
-        return 0;
+        cred_key_free(&user_key);
+        return write_error(CTAP2_ERR_OTHER, reply, reply_len);
     }
 
-    uint8_t flags = 0x01;
+    uint8_t flags = params.up ? 0x01 : 0;
     if (pin_verified)
         flags |= 0x04;
 
     if (params.hmac_secret_requested) {
-        uint8_t shared[HASH_SZ * 2];
-        uint8_t salt_dec[64];
-        uint8_t hs_output[64];
-        uint8_t mac[HASH_SZ];
-        uint8_t cred_random[HASH_SZ];
-        uint8_t iv[16] = {0};
-        Aes aes;
-        Hmac hmac;
-
-        /* Every exit below, the error jumps included, must scrub these: they
-         * hold the ECDH shared secret, the plaintext salts and the
-         * per-credential seed. Previously only the success path did, so any
-         * failure left them live on the stack for whatever ran next.
-         */
-        #define hs_fail(code) do { \
-            ForceZero(shared, sizeof(shared)); \
-            ForceZero(salt_dec, sizeof(salt_dec)); \
-            ForceZero(hs_output, sizeof(hs_output)); \
-            ForceZero(mac, sizeof(mac)); \
-            ForceZero(cred_random, sizeof(cred_random)); \
-            ret = (code); goto ga_cleanup; \
-        } while (0)
-
-        memset(shared, 0, sizeof(shared));
-        memset(salt_dec, 0, sizeof(salt_dec));
-        memset(hs_output, 0, sizeof(hs_output));
-        memset(mac, 0, sizeof(mac));
-        memset(cred_random, 0, sizeof(cred_random));
-
-        if (!params.hmac_secret_valid) { hs_fail(CTAP2_ERR_INVALID_CBOR); }
-        if (pin_shared_secret(params.hs_platform_qx, params.hs_platform_qy, shared) != 0) { hs_fail(CTAP2_ERR_PIN_AUTH_INVALID); }
-
-        if (wc_HmacInit(&hmac, NULL, 0) != 0) { hs_fail(CTAP2_ERR_PIN_AUTH_INVALID); }
-        if (wc_HmacSetKey(&hmac, SHA256, shared, HASH_SZ) != 0) { wc_HmacFree(&hmac); hs_fail(CTAP2_ERR_PIN_AUTH_INVALID); }
-        wc_HmacUpdate(&hmac, params.hs_salt_enc, params.hs_salt_enc_len);
-        wc_HmacFinal(&hmac, mac);
-        wc_HmacFree(&hmac);
-        if (!ct_memeq(mac, params.hs_salt_auth, 16)) { hs_fail(CTAP2_ERR_PIN_AUTH_INVALID); }
-
-        if (wc_AesInit(&aes, NULL, INVALID_DEVID) != 0) { hs_fail(CTAP2_ERR_PIN_AUTH_INVALID); }
-        if (wc_AesSetKey(&aes, shared + HASH_SZ, 32, iv, AES_DECRYPTION) != 0) { wc_AesFree(&aes); hs_fail(CTAP2_ERR_PIN_AUTH_INVALID); }
-        if (wc_AesCbcDecrypt(&aes, salt_dec, params.hs_salt_enc, params.hs_salt_enc_len) != 0) { wc_AesFree(&aes); hs_fail(CTAP2_ERR_PIN_AUTH_INVALID); }
-        wc_AesFree(&aes);
-
-        if (derive_cred_random(rpIdHash, params.cred_id, (uint16_t)params.cred_id_len, cred_random) != 0) { hs_fail(CTAP2_ERR_INVALID_COMMAND); }
-        uint16_t salt_blocks = (uint16_t)(params.hs_salt_enc_len / 32);
-        for (uint16_t i = 0; i < salt_blocks; i++) {
-            if (wc_HmacInit(&hmac, NULL, 0) != 0) { hs_fail(CTAP2_ERR_INVALID_COMMAND); }
-            if (wc_HmacSetKey(&hmac, SHA256, cred_random, HASH_SZ) != 0) { wc_HmacFree(&hmac); hs_fail(CTAP2_ERR_INVALID_COMMAND); }
-            wc_HmacUpdate(&hmac, salt_dec + (i * 32), 32);
-            wc_HmacFinal(&hmac, hs_output + (i * 32));
-            wc_HmacFree(&hmac);
-        }
-
-        if (wc_AesInit(&aes, NULL, INVALID_DEVID) != 0) { hs_fail(CTAP2_ERR_INVALID_COMMAND); }
-        memset(iv, 0, sizeof(iv));
-        if (wc_AesSetKey(&aes, shared + HASH_SZ, 32, iv, AES_ENCRYPTION) != 0) { wc_AesFree(&aes); hs_fail(CTAP2_ERR_INVALID_COMMAND); }
-        if (wc_AesCbcEncrypt(&aes, salt_dec, hs_output, params.hs_salt_enc_len) != 0) { wc_AesFree(&aes); hs_fail(CTAP2_ERR_INVALID_COMMAND); }
-        wc_AesFree(&aes);
-
-        WOLFCOSE_CBOR_CTX ext;
-        wc_CBOR_EncoderInit(&ext, ext_buf, sizeof(ext_buf));
-        if (wc_CBOR_EncodeMapStart(&ext, 1) != 0) { hs_fail(CTAP2_ERR_INVALID_COMMAND); }
-        if (cbor_put_text(&ext, "hmac-secret") != 0) { hs_fail(CTAP2_ERR_INVALID_COMMAND); }
-        if (wc_CBOR_EncodeBstr(&ext, salt_dec, params.hs_salt_enc_len) != 0) { hs_fail(CTAP2_ERR_INVALID_COMMAND); }
-        ext_len = (uint16_t)ext.idx;
-        ForceZero(shared, sizeof(shared));
-        ForceZero(mac, sizeof(mac));
-        ForceZero(cred_random, sizeof(cred_random));
-        ForceZero(hs_output, sizeof(hs_output));
-        ForceZero(salt_dec, sizeof(salt_dec));
-        #undef hs_fail
+        ret = hmac_secret_output(&params, rpIdHash, pin_verified, &rng,
+                                 ext_buf, sizeof(ext_buf), &ext_len);
+        if (ret != 0)
+            goto ga_cleanup;
     }
 
     if (build_authdata_assert(rpIdHash, flags, CTAP2_SIGN_COUNT,
@@ -1744,11 +1677,11 @@ static int ctap2_get_assertion(const uint8_t *payload, uint16_t payload_len,
     reply[0] = CTAP2_ERR_SUCCESS;
     /* A discoverable assertion additionally returns the user entity (4) so
      * the relying party knows which account signed in. */
-    if (wc_CBOR_EncodeMapStart(&c, disc ? 5 : 4) != 0) { ret = -1; goto ga_cleanup; }
+    if (wc_CBOR_EncodeMapStart(&c, disc ? 4 : 3) != 0) { ret = -1; goto ga_cleanup; }
     if (wc_CBOR_EncodeUint(&c, 1) != 0) { ret = -1; goto ga_cleanup; }
     if (wc_CBOR_EncodeMapStart(&c, 2) != 0) { ret = -1; goto ga_cleanup; }
     if (cbor_put_text(&c, "id") != 0) { ret = -1; goto ga_cleanup; }
-    if (wc_CBOR_EncodeBstr(&c, params.cred_id, params.cred_id_len) != 0) { ret = -1; goto ga_cleanup; }
+    if (wc_CBOR_EncodeBstr(&c, params.cred_id, CRED_ID_LEN) != 0) { ret = -1; goto ga_cleanup; }
     if (cbor_put_text(&c, "type") != 0) { ret = -1; goto ga_cleanup; }
     if (cbor_put_text(&c, "public-key") != 0) { ret = -1; goto ga_cleanup; }
 
@@ -1758,16 +1691,13 @@ static int ctap2_get_assertion(const uint8_t *payload, uint16_t payload_len,
     if (wc_CBOR_EncodeBstr(&c, sigbuf, (size_t)siglen) != 0) { ret = -1; goto ga_cleanup; }
     if (disc != NULL) {
         if (wc_CBOR_EncodeUint(&c, 4) != 0) { ret = -1; goto ga_cleanup; }
-        if (wc_CBOR_EncodeMapStart(&c, disc->user_name[0] ? 2 : 1) != 0) { ret = -1; goto ga_cleanup; }
-        if (cbor_put_text(&c, "id") != 0) { ret = -1; goto ga_cleanup; }
-        if (wc_CBOR_EncodeBstr(&c, disc->user_id, disc->user_id_len) != 0) { ret = -1; goto ga_cleanup; }
-        if (disc->user_name[0]) {
-            if (cbor_put_text(&c, "name") != 0) { ret = -1; goto ga_cleanup; }
-            if (cbor_put_text(&c, disc->user_name) != 0) { ret = -1; goto ga_cleanup; }
+        /* A single matching discoverable credential needs only the handle. */
+        if (wc_CBOR_EncodeMapStart(&c, 1) != 0 ||
+            cbor_put_text(&c, "id") != 0 ||
+            wc_CBOR_EncodeBstr(&c, disc->user_id, disc->user_id_len) != 0) {
+            ret = -1; goto ga_cleanup;
         }
     }
-    if (wc_CBOR_EncodeUint(&c, 5) != 0) { ret = -1; goto ga_cleanup; }
-    if (wc_CBOR_EncodeUint(&c, disc ? disc_count : 1) != 0) { ret = -1; goto ga_cleanup; }
 
     *reply_len = (uint16_t)(c.idx + 1);
 
@@ -1781,343 +1711,270 @@ ga_cleanup:
     return 0;
 }
 
-/* The clientPIN handler has around twenty exit paths, and these hold the
- * ECDH shared secret and the decrypted PIN. Keeping them at file scope lets
- * the wrapper below scrub them on every one of those paths, including the
- * error returns, rather than relying on each to remember.
- */
-static uint8_t pin_shared[HASH_SZ * 2]; /* 32-byte HMAC key + 32-byte AES key */
-static uint8_t pin_tmp[64];
+/* A PIN is 4 or more Unicode scalar values, at most 63 UTF-8 bytes,
+ * zero padded to exactly 64 bytes. Reject malformed or non-minimal UTF-8. */
+static int pin_plain_length(const uint8_t *pin)
+{
+    unsigned i = 0, count = 0, len;
+    while (i < 64 && pin[i]) {
+        unsigned b = pin[i++], n;
+        if (b < 0x80)
+            n = 0;
+        else if (b < 0xc2 || b > 0xf4)
+            return -1;
+        else
+            n = b < 0xe0 ? 1 : b < 0xf0 ? 2 : 3;
+        if (i + n > 63 ||
+            (b == 0xe0 && pin[i] < 0xa0) || (b == 0xed && pin[i] >= 0xa0) ||
+            (b == 0xf0 && pin[i] < 0x90) || (b == 0xf4 && pin[i] >= 0x90))
+            return -1;
+        for (unsigned j = 0; j < n; ++j)
+            if ((pin[i++] & 0xc0) != 0x80)
+                return -1;
+        count++;
+    }
+    len = i;
+    while (i < 64)
+        if (pin[i++] != 0)
+            return -1;
+    return count >= 4 ? (int)len : -1;
+}
 
-static int ctap2_client_pin_inner(const uint8_t *payload, uint16_t payload_len,
-                            uint8_t *reply, uint16_t reply_max, uint16_t *reply_len)
+enum pin_command {
+    PIN_RETRIES = 1, PIN_AGREEMENT = 2, PIN_SET = 3, PIN_CHANGE = 4,
+    PIN_GET_TOKEN = 5, PIN_GET_SCOPED_TOKEN = 9
+};
+
+struct pin_request {
+    unsigned protocol, command, permissions;
+    bool has_permissions;
+    const uint8_t *peer, *auth, *new_pin, *pin_hash, *rp;
+    size_t peer_len;
+    uint32_t auth_len, new_len, hash_len, rp_len;
+};
+
+static int parse_client_pin(const uint8_t *buf, size_t len, struct pin_request *p)
 {
     WOLFCOSE_CBOR_CTX c;
     uint32_t items;
-    uint32_t pinProtocol = 0, subCmd = 0;
-    const uint8_t *key_agree = NULL; size_t key_agree_len = 0;
-    const uint8_t *pin_auth = NULL; uint32_t pin_auth_len = 0;
-    const uint8_t *newPinEnc = NULL; uint32_t newPinEnc_len = 0;
-    const uint8_t *pinHashEnc = NULL; uint32_t pinHashEnc_len = 0;
-    uint8_t platform_qx[ECC_SZ], platform_qy[ECC_SZ];
-    Hmac hmac;
-    WC_RNG rng;
-    int ret = 0;
-
-    pin_state_load();
-
-    wc_CBOR_DecoderInit(&c, payload + 1, (size_t)(payload_len - 1));
+    uint64_t key, v;
+    wc_CBOR_DecoderInit(&c, buf, len);
     if (cbor_read_map(&c, &items) != 0)
         return -1;
     for (uint32_t i = 0; i < items; i++) {
-        uint64_t key;
-        if (wc_CBOR_DecodeUint(&c, &key) != WOLFCOSE_SUCCESS)
+        if (wc_CBOR_DecodeUint(&c, &key) != 0)
             return -1;
         switch (key) {
-            case 1: { /* pinProtocol */
-                uint64_t v;
-                if (wc_CBOR_DecodeUint(&c, &v) != WOLFCOSE_SUCCESS)
-                    return -1;
-                pinProtocol = (uint32_t)v;
-                break;
+        case 1:
+        case 2:
+        case 9:
+            if (wc_CBOR_DecodeUint(&c, &v) != 0 || v > UINT8_MAX)
+                return -1;
+            if (key == 1)
+                p->protocol = (unsigned)v;
+            else if (key == 2)
+                p->command = (unsigned)v;
+            else {
+                p->has_permissions = true;
+                p->permissions = (unsigned)v;
             }
-            case 2: { /* subCmd */
-                uint64_t v;
-                if (wc_CBOR_DecodeUint(&c, &v) != WOLFCOSE_SUCCESS)
-                    return -1;
-                subCmd = (uint32_t)v;
-                break;
-            }
-            case 3: /* keyAgreement */
-                if (wc_CBOR_SkipItem(&c, &key_agree,
-                                     &key_agree_len) != WOLFCOSE_SUCCESS)
-                    return -1;
-                break;
-            case 4: /* pinAuth */
-                if (cbor_read_bytes(&c, &pin_auth, &pin_auth_len) != 0)
-                    return -1;
-                break;
-            case 5: /* newPinEnc */
-                if (cbor_read_bytes(&c, &newPinEnc, &newPinEnc_len) != 0)
-                    return -1;
-                break;
-            case 6: /* pinHashEnc */
-                if (cbor_read_bytes(&c, &pinHashEnc, &pinHashEnc_len) != 0)
-                    return -1;
-                break;
-            default:
-                if (wc_CBOR_Skip(&c) != WOLFCOSE_SUCCESS)
-                    return -1;
-                break;
-        }
-    }
-
-    if (pinProtocol != CTAP2_PIN_PROTOCOL_SUPPORTED) {
-        reply[0] = CTAP2_ERR_PIN_AUTH_INVALID; *reply_len = 1; return 0;
-    }
-
-    switch (subCmd) {
-        case 1: { /* getRetries */
-            WOLFCOSE_CBOR_CTX rc;
-            wc_CBOR_EncoderInit(&rc, reply + 1, (size_t)(reply_max - 1));
-            reply[0] = CTAP2_ERR_SUCCESS;
-            if (wc_CBOR_EncodeMapStart(&rc, 1) != 0) return -1;
-            if (wc_CBOR_EncodeUint(&rc, 3) != 0) return -1; /* PIN_RETRIES */
-            if (wc_CBOR_EncodeUint(&rc, pin_store.retries) != 0) return -1;
-            *reply_len = (uint16_t)(rc.idx + 1);
-            return 0;
-        }
-        case 2: { /* getKeyAgreement */
-            WOLFCOSE_CBOR_CTX rc;
-            if (wc_InitRng(&rng) != 0) {
-                reply[0] = CTAP2_ERR_INVALID_COMMAND; *reply_len = 1; return 0;
-            }
-            if (pin_generate_agreement_key(&rng) != 0) {
-                wc_FreeRng(&rng);
-                reply[0] = CTAP2_ERR_INVALID_COMMAND; *reply_len = 1; return 0;
-            }
-            wc_FreeRng(&rng);
-            wc_CBOR_EncoderInit(&rc, reply + 1, (size_t)(reply_max - 1));
-            reply[0] = CTAP2_ERR_SUCCESS;
-            if (wc_CBOR_EncodeMapStart(&rc, 1) != 0) return -1;
-            if (wc_CBOR_EncodeUint(&rc, 1) != 0) return -1;
-            if (encode_cose_pubkey(&rc, &pin_agree_key,
-                                   COSE_ALG_ECDH_ES_HKDF256) != 0) return -1;
-            *reply_len = (uint16_t)(rc.idx + 1);
-            return 0;
-        }
-        case 3: { /* setPIN */
-            if (pin_store.magic == FLASH_PIN_MAGIC) {
-                reply[0] = CTAP2_ERR_PIN_AUTH_INVALID; *reply_len = 1; return 0;
-            }
-            if (!key_agree || !pin_agree_valid || parse_cose_pubkey(key_agree, key_agree_len, platform_qx, platform_qy) != 0) {
-                reply[0] = CTAP2_ERR_INVALID_CBOR; *reply_len = 1; return 0;
-            }
-            if (!pin_auth || pin_auth_len != 16 || !newPinEnc || newPinEnc_len != 64) {
-                reply[0] = CTAP2_ERR_INVALID_LENGTH; *reply_len = 1; return 0;
-            }
-            if (pin_shared_secret(platform_qx, platform_qy, pin_shared) != 0) {
-                reply[0] = CTAP2_ERR_PIN_AUTH_INVALID; *reply_len = 1; return 0;
-            }
-            /* pinAuth = LEFT(HMAC(sharedSecret[0:32], newPinEnc), 16) */
-            if (wc_HmacInit(&hmac, NULL, 0) != 0) { return write_error(CTAP2_ERR_PIN_AUTH_INVALID, reply, reply_len); }
-            if (wc_HmacSetKey(&hmac, SHA256, pin_shared, HASH_SZ) != 0) { wc_HmacFree(&hmac); return write_error(CTAP2_ERR_PIN_AUTH_INVALID, reply, reply_len); }
-            wc_HmacUpdate(&hmac, newPinEnc, newPinEnc_len);
-            wc_HmacFinal(&hmac, pin_tmp);
-            wc_HmacFree(&hmac);
-            if (!ct_memeq(pin_tmp, pin_auth, 16)) {
-                reply[0] = CTAP2_ERR_PIN_AUTH_INVALID; *reply_len = 1; return 0;
-            }
-            /* newPinEnc: AES-256-CBC(sharedSecret[32:], iv=0, padded PIN, 64 bytes) */
-            {
-                Aes aes;
-                uint8_t iv[16] = {0};
-                if (wc_AesInit(&aes, NULL, INVALID_DEVID) != 0) { reply[0] = CTAP2_ERR_PIN_AUTH_INVALID; *reply_len = 1; return 0; }
-                if (wc_AesSetKey(&aes, pin_shared + 32, 32, iv, AES_DECRYPTION) != 0) { wc_AesFree(&aes); reply[0] = CTAP2_ERR_PIN_AUTH_INVALID; *reply_len = 1; return 0; }
-                if (wc_AesCbcDecrypt(&aes, pin_tmp, newPinEnc, newPinEnc_len) != 0) { wc_AesFree(&aes); reply[0] = CTAP2_ERR_PIN_AUTH_INVALID; *reply_len = 1; return 0; }
-                wc_AesFree(&aes);
-            }
-            /* derive hash */
-            uint16_t pin_len = 0;
-            for (int i = 0; i < 64; i++) {
-                if (pin_tmp[i] == 0) { pin_len = (uint16_t)i; break; }
-            }
-            if (pin_len == 0) pin_len = 64;
-            if (pin_len < 4 || pin_len > 63) {
-                reply[0] = CTAP2_ERR_PIN_POLICY_VIOLATION; *reply_len = 1; return 0;
-            }
-            if (!indicator_wait_for_button(0x20, 0x20, 0)) {
-                reply[0] = CTAP2_ERR_USER_ACTION_TIMEOUT; *reply_len = 1; return 0;
-            }
-            if (pin_hash_plain(pin_tmp, pin_len, pin_store.pin_hash) != 0) {
-                reply[0] = CTAP2_ERR_PIN_AUTH_INVALID; *reply_len = 1; return 0;
-            }
-            /* Unconditional: this call is what commits the PIN hash and the
-             * magic that marks a PIN as configured. pin_restore_retries()
-             * would skip the write whenever the counter already sat at its
-             * maximum, which is precisely the first-setPIN case.
-             */
-            pin_store.retries = PIN_MAX_RETRIES;
-            pin_state_save();
-            if (wc_InitRng(&rng) != 0) {
-                reply[0] = CTAP2_ERR_INVALID_COMMAND; *reply_len = 1; return 0;
-            }
-            if (pin_reset_token(&rng) != 0) {
-                wc_FreeRng(&rng);
-                reply[0] = CTAP2_ERR_INVALID_COMMAND; *reply_len = 1; return 0;
-            }
-            wc_FreeRng(&rng);
-            WOLFCOSE_CBOR_CTX rc;
-            wc_CBOR_EncoderInit(&rc, reply + 1, (size_t)(reply_max - 1));
-            reply[0] = CTAP2_ERR_SUCCESS;
-            if (wc_CBOR_EncodeMapStart(&rc, 0) != 0) return -1;
-            *reply_len = (uint16_t)(rc.idx + 1);
-            return 0;
-        }
-        case 4: { /* changePIN */
-            if (pin_store.magic != FLASH_PIN_MAGIC) {
-                reply[0] = CTAP2_ERR_PIN_NOT_SET; *reply_len = 1; return 0;
-            }
-            if (pin_store.retries == 0) {
-                reply[0] = CTAP2_ERR_PIN_BLOCKED; *reply_len = 1; return 0;
-            }
-            if (!key_agree || !pin_agree_valid || parse_cose_pubkey(key_agree, key_agree_len, platform_qx, platform_qy) != 0) {
-                reply[0] = CTAP2_ERR_INVALID_CBOR; *reply_len = 1; return 0;
-            }
-            if (!pin_auth || pin_auth_len != 16 || !newPinEnc || newPinEnc_len != 64 || !pinHashEnc || pinHashEnc_len != 16) {
-                reply[0] = CTAP2_ERR_INVALID_LENGTH; *reply_len = 1; return 0;
-            }
-            if (pin_shared_secret(platform_qx, platform_qy, pin_shared) != 0) {
-                return write_error(CTAP2_ERR_PIN_AUTH_INVALID, reply, reply_len);
-            }
-            /* pinHashEnc: AES-256-CBC(sharedSecret[32:], iv=0, LEFT(SHA256(PIN),16)) */
-            {
-                Aes aes;
-                uint8_t iv[16] = {0};
-                if (wc_AesInit(&aes, NULL, INVALID_DEVID) != 0) { return write_error(CTAP2_ERR_PIN_AUTH_INVALID, reply, reply_len); }
-                if (wc_AesSetKey(&aes, pin_shared + 32, 32, iv, AES_DECRYPTION) != 0) { wc_AesFree(&aes); return write_error(CTAP2_ERR_PIN_AUTH_INVALID, reply, reply_len); }
-                if (wc_AesCbcDecrypt(&aes, pin_tmp, pinHashEnc, pinHashEnc_len) != 0) { wc_AesFree(&aes); return write_error(CTAP2_ERR_PIN_AUTH_INVALID, reply, reply_len); }
-                wc_AesFree(&aes);
-            }
-            if (pin_spend_retry() != 0) {
-                reply[0] = CTAP2_ERR_PIN_BLOCKED; *reply_len = 1; return 0;
-            }
-            if (!ct_memeq(pin_tmp, pin_store.pin_hash, 16)) {
-                ForceZero(pin_tmp, sizeof(pin_tmp));
-                ForceZero(pin_shared, sizeof(pin_shared));
-                reply[0] = CTAP2_ERR_PIN_INVALID; *reply_len = 1; return 0;
-            }
-            if (wc_HmacInit(&hmac, NULL, 0) != 0) { return write_error(CTAP2_ERR_PIN_AUTH_INVALID, reply, reply_len); }
-            if (wc_HmacSetKey(&hmac, SHA256, pin_shared, HASH_SZ) != 0) { wc_HmacFree(&hmac); return write_error(CTAP2_ERR_PIN_AUTH_INVALID, reply, reply_len); }
-            wc_HmacUpdate(&hmac, newPinEnc, newPinEnc_len);
-            /* For changePIN, the auth covers both the new PIN and the old hash */
-            wc_HmacUpdate(&hmac, pinHashEnc, pinHashEnc_len);
-            wc_HmacFinal(&hmac, pin_tmp);
-            wc_HmacFree(&hmac);
-            if (!ct_memeq(pin_tmp, pin_auth, 16)) {
-                ForceZero(pin_tmp, sizeof(pin_tmp));
-                ForceZero(pin_shared, sizeof(pin_shared));
-                return write_error(CTAP2_ERR_PIN_AUTH_INVALID, reply, reply_len);
-            }
-            /* Decrypt newPinEnc (IV=0) */
-            {
-                Aes aes;
-                uint8_t iv[16] = {0};
-                if (wc_AesInit(&aes, NULL, INVALID_DEVID) != 0) { return write_error(CTAP2_ERR_PIN_AUTH_INVALID, reply, reply_len); }
-                if (wc_AesSetKey(&aes, pin_shared + 32, 32, iv, AES_DECRYPTION) != 0) { wc_AesFree(&aes); return write_error(CTAP2_ERR_PIN_AUTH_INVALID, reply, reply_len); }
-                if (wc_AesCbcDecrypt(&aes, pin_tmp, newPinEnc, newPinEnc_len) != 0) { wc_AesFree(&aes); return write_error(CTAP2_ERR_PIN_AUTH_INVALID, reply, reply_len); }
-                wc_AesFree(&aes);
-            }
-            uint16_t pin_len = 0;
-            for (int i = 0; i < 64; i++) {
-                if (pin_tmp[i] == 0) { pin_len = (uint16_t)i; break; }
-            }
-            if (pin_len == 0) pin_len = 64;
-            if (pin_len < 4 || pin_len > 63) {
-                return write_error(CTAP2_ERR_PIN_POLICY_VIOLATION, reply, reply_len);
-            }
-            if (pin_hash_plain(pin_tmp, pin_len, pin_store.pin_hash) != 0) {
-                reply[0] = CTAP2_ERR_PIN_AUTH_INVALID; *reply_len = 1; return 0;
-            }
-            /* Unconditional: this call is what commits the PIN hash and the
-             * magic that marks a PIN as configured. pin_restore_retries()
-             * would skip the write whenever the counter already sat at its
-             * maximum, which is precisely the first-setPIN case.
-             */
-            pin_store.retries = PIN_MAX_RETRIES;
-            pin_state_save();
-            if (wc_InitRng(&rng) != 0) {
-                reply[0] = CTAP2_ERR_INVALID_COMMAND; *reply_len = 1; return 0;
-            }
-            if (pin_reset_token(&rng) != 0) {
-                wc_FreeRng(&rng);
-                reply[0] = CTAP2_ERR_INVALID_COMMAND; *reply_len = 1; return 0;
-            }
-            wc_FreeRng(&rng);
-            WOLFCOSE_CBOR_CTX rc;
-            wc_CBOR_EncoderInit(&rc, reply + 1, (size_t)(reply_max - 1));
-            reply[0] = CTAP2_ERR_SUCCESS;
-            if (wc_CBOR_EncodeMapStart(&rc, 0) != 0) return -1;
-            *reply_len = (uint16_t)(rc.idx + 1);
-            return 0;
-        }
-        case 5: { /* getPINToken */
-            if (pin_store.magic != FLASH_PIN_MAGIC) {
-                reply[0] = CTAP2_ERR_PIN_NOT_SET; *reply_len = 1; return 0;
-            }
-            if (pin_store.retries == 0) {
-                reply[0] = CTAP2_ERR_PIN_BLOCKED; *reply_len = 1; return 0;
-            }
-            if (!key_agree || !pin_agree_valid || parse_cose_pubkey(key_agree, key_agree_len, platform_qx, platform_qy) != 0) {
-                reply[0] = CTAP2_ERR_INVALID_CBOR; *reply_len = 1; return 0;
-            }
-            if (!pinHashEnc || pinHashEnc_len != 16) {
-                reply[0] = CTAP2_ERR_INVALID_LENGTH; *reply_len = 1; return 0;
-            }
-            if (pin_shared_secret(platform_qx, platform_qy, pin_shared) != 0) {
-                reply[0] = CTAP2_ERR_PIN_AUTH_INVALID; *reply_len = 1; return 0;
-            }
-            /* pinHashEnc for protocol 1 is a single AES block with IV=0. */
-            {
-                Aes aes;
-                uint8_t iv[16] = {0};
-                if (wc_AesInit(&aes, NULL, INVALID_DEVID) != 0) { reply[0] = CTAP2_ERR_PIN_AUTH_INVALID; *reply_len = 1; return 0; }
-                if (wc_AesSetKey(&aes, pin_shared + 32, 32, iv, AES_DECRYPTION) != 0) { wc_AesFree(&aes); reply[0] = CTAP2_ERR_PIN_AUTH_INVALID; *reply_len = 1; return 0; }
-                if (wc_AesCbcDecrypt(&aes, pin_tmp, pinHashEnc, pinHashEnc_len) != 0) { wc_AesFree(&aes); reply[0] = CTAP2_ERR_PIN_AUTH_INVALID; *reply_len = 1; return 0; }
-                wc_AesFree(&aes);
-            }
-            if (pin_spend_retry() != 0) {
-                reply[0] = CTAP2_ERR_PIN_BLOCKED; *reply_len = 1; return 0;
-            }
-            if (!ct_memeq(pin_tmp, pin_store.pin_hash, 16)) {
-                ForceZero(pin_tmp, sizeof(pin_tmp));
-                ForceZero(pin_shared, sizeof(pin_shared));
-                reply[0] = CTAP2_ERR_PIN_INVALID; *reply_len = 1; return 0;
-            }
-            if (wc_InitRng(&rng) != 0) {
-                reply[0] = CTAP2_ERR_INVALID_COMMAND; *reply_len = 1; return 0;
-            }
-            if (pin_reset_token(&rng) != 0) {
-                wc_FreeRng(&rng);
-                reply[0] = CTAP2_ERR_INVALID_COMMAND; *reply_len = 1; return 0;
-            }
-            pin_restore_retries();
-            /* Encrypt pinToken with AES-256-CBC, IV=0, no IV prefix (protocol 1). */
-            {
-                Aes aes;
-                uint8_t iv[16] = {0};
-                uint16_t enc_len = sizeof(pin_token);
-                if (wc_AesInit(&aes, NULL, INVALID_DEVID) != 0) { wc_FreeRng(&rng); reply[0] = CTAP2_ERR_PIN_AUTH_INVALID; *reply_len = 1; return 0; }
-                if (wc_AesSetKey(&aes, pin_shared + 32, 32, iv, AES_ENCRYPTION) != 0) { wc_AesFree(&aes); wc_FreeRng(&rng); reply[0] = CTAP2_ERR_PIN_AUTH_INVALID; *reply_len = 1; return 0; }
-                if (wc_AesCbcEncrypt(&aes, pin_tmp, pin_token, sizeof(pin_token)) != 0) { wc_AesFree(&aes); wc_FreeRng(&rng); reply[0] = CTAP2_ERR_PIN_AUTH_INVALID; *reply_len = 1; return 0; }
-                wc_AesFree(&aes);
-                WOLFCOSE_CBOR_CTX rc;
-                wc_CBOR_EncoderInit(&rc, reply + 1, (size_t)(reply_max - 1));
-                reply[0] = CTAP2_ERR_SUCCESS;
-                if (wc_CBOR_EncodeMapStart(&rc, 1) != 0) { wc_FreeRng(&rng); return -1; }
-                if (wc_CBOR_EncodeUint(&rc, 2) != 0) { wc_FreeRng(&rng); return -1; }
-                if (wc_CBOR_EncodeBstr(&rc, pin_tmp, enc_len) != 0) { wc_FreeRng(&rng); return -1; }
-                *reply_len = (uint16_t)(rc.idx + 1);
-                wc_FreeRng(&rng);
-                return 0;
-            }
-        }
+            break;
+        case 3:
+            if (wc_CBOR_SkipItem(&c, &p->peer, &p->peer_len) != 0)
+                return -1;
+            break;
+        case 4:
+            if (cbor_read_bytes(&c, &p->auth, &p->auth_len) != 0)
+                return -1;
+            break;
+        case 5:
+            if (cbor_read_bytes(&c, &p->new_pin, &p->new_len) != 0)
+                return -1;
+            break;
+        case 6:
+            if (cbor_read_bytes(&c, &p->pin_hash, &p->hash_len) != 0)
+                return -1;
+            break;
+        case 10:
+            if (cbor_read_text(&c, &p->rp, &p->rp_len) != 0)
+                return -1;
+            break;
         default:
-            reply[0] = CTAP2_ERR_INVALID_COMMAND;
-            *reply_len = 1;
-            return 0;
+            if (wc_CBOR_Skip(&c) != 0)
+                return -1;
+        }
     }
+    return c.idx == len ? 0 : -1;
+}
+
+static int pin_issue_token(const struct pin_request *p, const struct pin_keys *keys,
+                           WOLFCOSE_CBOR_CTX *reply)
+{
+    WC_RNG rng;
+    uint8_t enc[sizeof(token.value) + 16];
+    int status = CTAP2_ERR_OTHER;
+    pin_clear_token();
+    if (wc_InitRng(&rng) != 0)
+        return CTAP2_ERR_OTHER;
+    if (wc_RNG_GenerateBlock(&rng, token.value, sizeof(token.value)) != 0 ||
+        pin_cbc(p->protocol, keys, AES_ENCRYPTION, token.value, enc,
+                sizeof(token.value), &rng) != 0)
+        goto done;
+    if (p->command == PIN_GET_SCOPED_TOKEN) {
+        if (wc_Sha256Hash(p->rp, p->rp_len, token.rp_hash) != 0)
+            goto done;
+        token.bound = true;
+        token.permissions = p->permissions;
+    } else {
+        token.permissions = PIN_PERMISSION_MC | PIN_PERMISSION_GA;
+    }
+    if (wc_CBOR_EncodeMapStart(reply, 1) != 0 ||
+        wc_CBOR_EncodeUint(reply, 2) != 0 ||
+        wc_CBOR_EncodeBstr(reply, enc, sizeof(token.value) + pin_iv_len(p->protocol)) != 0)
+        goto done;
+    token.protocol = p->protocol;
+    token.expires = time_us_64() + PIN_USB_TIMEOUT_US;
+    status = CTAP2_ERR_SUCCESS;
+done:
+    wc_FreeRng(&rng);
+    if (status != CTAP2_ERR_SUCCESS)
+        pin_clear_token();
+    return status;
+}
+
+static int pin_process(const struct pin_request *p, WOLFCOSE_CBOR_CTX *reply,
+                       struct pin_keys *keys, uint8_t *tmp)
+{
+    unsigned protocol = p->protocol;
+    bool changing = p->command == PIN_CHANGE;
+    bool writing = changing || p->command == PIN_SET;
+    uint8_t qx[ECC_SZ], qy[ECC_SZ];
+    int len;
+
+    pin_state_load();
+    if (!p->command)
+        return CTAP2_ERR_MISSING_PARAMETER;
+    if (p->command == PIN_RETRIES) {
+        if (wc_CBOR_EncodeMapStart(reply, 2) != 0 ||
+            wc_CBOR_EncodeUint(reply, 3) != 0 ||
+            wc_CBOR_EncodeUint(reply, pin_store.retries) != 0 ||
+            wc_CBOR_EncodeUint(reply, 4) != 0 ||
+            cbor_put_bool(reply, pin_mismatches >= 3) != 0)
+            return CTAP2_ERR_OTHER;
+        return CTAP2_ERR_SUCCESS;
+    }
+    if (!protocol)
+        return CTAP2_ERR_MISSING_PARAMETER;
+    if (!pin_protocol_supported(protocol))
+        return CTAP2_ERR_INVALID_PARAMETER;
+    if (p->command == PIN_AGREEMENT) {
+        WC_RNG rng;
+        int ret;
+        if (wc_InitRng(&rng) != 0)
+            return CTAP2_ERR_OTHER;
+        ret = pin_generate_agreement_key(protocol, &rng);
+        wc_FreeRng(&rng);
+        if (ret != 0 || wc_CBOR_EncodeMapStart(reply, 1) != 0 ||
+            wc_CBOR_EncodeUint(reply, 1) != 0 ||
+            encode_cose_pubkey(reply, &agreements[protocol - 1].key,
+                               COSE_ALG_ECDH_ES_HKDF256) != 0)
+            return CTAP2_ERR_OTHER;
+        return CTAP2_ERR_SUCCESS;
+    }
+    if (!writing && p->command != PIN_GET_TOKEN && p->command != PIN_GET_SCOPED_TOKEN)
+        return CTAP2_ERR_INVALID_SUBCOMMAND;
+    if (p->command == PIN_GET_SCOPED_TOKEN) {
+        if (!p->has_permissions)
+            return CTAP2_ERR_MISSING_PARAMETER;
+        if (!p->permissions)
+            return CTAP2_ERR_INVALID_PARAMETER;
+        if (p->permissions & ~(PIN_PERMISSION_MC | PIN_PERMISSION_GA))
+            return CTAP2_ERR_UNAUTHORIZED_PERMISSION;
+        if (!p->rp || !p->rp_len)
+            return CTAP2_ERR_MISSING_PARAMETER;
+    } else if (p->has_permissions || p->rp) {
+        return CTAP2_ERR_INVALID_PARAMETER;
+    }
+    if (!p->peer || (writing && (!p->auth || !p->new_pin)) ||
+        (p->command != PIN_SET && !p->pin_hash))
+        return CTAP2_ERR_MISSING_PARAMETER;
+    if ((writing && (p->auth_len != pin_auth_len(protocol) ||
+                     p->new_len != 64 + pin_iv_len(protocol))) ||
+        (p->command != PIN_SET && p->hash_len != 16 + pin_iv_len(protocol)))
+        return CTAP2_ERR_INVALID_LENGTH;
+    if (p->command == PIN_SET && pin_store.magic)
+        return CTAP2_ERR_PIN_AUTH_INVALID;
+    if (p->command != PIN_SET && !pin_store.magic)
+        return CTAP2_ERR_PIN_NOT_SET;
+    if (!pin_store.retries)
+        return CTAP2_ERR_PIN_BLOCKED;
+    if (pin_mismatches >= 3)
+        return CTAP2_ERR_PIN_AUTH_BLOCKED;
+
+    if (parse_cose_pubkey(p->peer, p->peer_len, qx, qy) != 0 ||
+        pin_shared_secret(protocol, qx, qy, keys) != 0)
+        return CTAP2_ERR_INVALID_PARAMETER;
+
+    /* Authenticate a change before spending a retry or decrypting anything. */
+    if (writing &&
+        (pin_mac(keys->mac, p->new_pin, p->new_len, p->pin_hash,
+                 changing ? p->hash_len : 0, tmp) != 0 ||
+         !ct_memeq(tmp, p->auth, p->auth_len)))
+        return CTAP2_ERR_PIN_AUTH_INVALID;
+
+    if (p->command != PIN_SET) {
+        if (pin_spend_retry() != 0)
+            return CTAP2_ERR_PIN_BLOCKED;
+        if (pin_cbc(protocol, keys, AES_DECRYPTION, p->pin_hash, tmp, 16, NULL) != 0 ||
+            !ct_memeq(tmp, pin_store.pin_hash, 16)) {
+            pin_clear_agreement(protocol);
+            pin_clear_token();
+            pin_mismatches++;
+            if (!pin_store.retries)
+                return CTAP2_ERR_PIN_BLOCKED;
+            return pin_mismatches >= 3 ? CTAP2_ERR_PIN_AUTH_BLOCKED : CTAP2_ERR_PIN_INVALID;
+        }
+        pin_mismatches = 0;
+        pin_restore_retries();
+    }
+    if (!writing)
+        return pin_issue_token(p, keys, reply);
+
+    if (pin_cbc(protocol, keys, AES_DECRYPTION, p->new_pin, tmp, 64, NULL) != 0)
+        return CTAP2_ERR_PIN_AUTH_INVALID;
+    len = pin_plain_length(tmp);
+    if (len < 0)
+        return CTAP2_ERR_PIN_POLICY_VIOLATION;
+    if (!changing && !indicator_wait_for_button(0x20, 0x20, 0))
+        return CTAP2_ERR_USER_ACTION_TIMEOUT;
+    /* Use separate scratch storage so a hash error leaves the old PIN intact. */
+    if (wc_Sha256Hash(tmp, (word32)len, keys->mac) != 0)
+        return CTAP2_ERR_OTHER;
+    memcpy(pin_store.pin_hash, keys->mac, HASH_SZ);
+    pin_store.retries = PIN_MAX_RETRIES;
+    pin_state_save();
+    pin_clear_token();
+    return CTAP2_ERR_SUCCESS;
 }
 
 static int ctap2_client_pin(const uint8_t *payload, uint16_t payload_len,
                             uint8_t *reply, uint16_t reply_max,
                             uint16_t *reply_len)
 {
-    int ret = ctap2_client_pin_inner(payload, payload_len, reply, reply_max,
-                                     reply_len);
-    ForceZero(pin_shared, sizeof(pin_shared));
-    ForceZero(pin_tmp, sizeof(pin_tmp));
-    return ret;
+    struct pin_request p = {0};
+    struct pin_keys keys;
+    uint8_t tmp[64];
+    WOLFCOSE_CBOR_CTX c;
+    int status;
+    if (parse_client_pin(payload + 1, payload_len - 1, &p) != 0)
+        return write_error(CTAP2_ERR_INVALID_CBOR, reply, reply_len);
+    wc_CBOR_EncoderInit(&c, reply + 1, reply_max - 1);
+    status = pin_process(&p, &c, &keys, tmp);
+    ForceZero(&keys, sizeof(keys));
+    ForceZero(tmp, sizeof(tmp));
+    reply[0] = (uint8_t)status;
+    *reply_len = status == CTAP2_ERR_SUCCESS ? (uint16_t)(1 + c.idx) : 1;
+    return 0;
 }
 
 void ctap2_reset_state(void)
@@ -2130,9 +1987,11 @@ void ctap2_reset_state(void)
 int ctap2_handle_cbor(const uint8_t *payload, uint16_t payload_len,
                       uint8_t *reply, uint16_t reply_max, uint16_t *reply_len)
 {
-    if (payload_len == 0 || reply_max < 1)
+    if (!payload || !reply || !reply_len || payload_len == 0 || reply_max < 1)
         return -1;
 
+    if (payload_len > CTAP2_MAX_MSG_SIZE)
+        return write_error(CTAP2_ERR_INVALID_LENGTH, reply, reply_len);
     uint8_t cmd = payload[0];
     switch (cmd) {
         case CTAP2_CMD_MAKE_CREDENTIAL:
@@ -2143,7 +2002,13 @@ int ctap2_handle_cbor(const uint8_t *payload, uint16_t payload_len,
             return ctap2_write_getinfo(reply, reply_max, reply_len);
         case CTAP2_CMD_CLIENT_PIN:
             return ctap2_client_pin(payload, payload_len, reply, reply_max, reply_len);
+        case CTAP2_CMD_SELECTION:
+            return write_error(indicator_wait_for_button(0x20, 0x20, 0) ?
+                               CTAP2_ERR_SUCCESS : CTAP2_ERR_USER_ACTION_TIMEOUT,
+                               reply, reply_len);
         case CTAP2_CMD_RESET:
+            if (time_us_64() > 10000000ULL)
+                return write_error(CTAP2_ERR_NOT_ALLOWED, reply, reply_len);
             /* Destructive and reachable by any USB host, so it must be gated
              * on the physical button exactly like a signing operation.
              * Without this, plugging the key into a hostile machine is enough
@@ -2153,20 +2018,17 @@ int ctap2_handle_cbor(const uint8_t *payload, uint16_t payload_len,
                 *reply_len = 1;
                 return 0;
             }
-            pin_state_reset();
-            cred_store_wipe();
-            fdo_init();
             /* Wiping the PIN and the vault does not touch credentials: they
              * are derived from the master secret, not stored. Rotating the
              * PUF salt re-derives that secret, which is what actually
              * invalidates every previously issued credential -- including
              * non-discoverable and U2F ones -- as a reset must.
              */
-            if (puf_rotate_salt() != 0) {
-                reply[0] = CTAP2_ERR_INVALID_COMMAND;
-                *reply_len = 1;
-                return 0;
-            }
+            if (puf_rotate_salt() != 0)
+                return write_error(CTAP2_ERR_OTHER, reply, reply_len);
+            pin_state_reset();
+            cred_store_wipe();
+            fdo_init();
             reply[0] = CTAP2_ERR_SUCCESS;
             *reply_len = 1;
             return 0;

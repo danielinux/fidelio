@@ -44,33 +44,31 @@ extern void ForceZero(void* mem, word32 len);
 #define COSE_MLDSA65  (-49)
 #define COSE_MLDSA87  (-50)
 
-/* Ranked weakest to strongest. cred_alg_best() picks the highest rank the
- * relying party is willing to accept.
- */
+/* Reverse iteration gives the advertised preference order. */
 static const struct cred_alg alg_table[] = {
 #ifdef HAVE_ECC256
-    { CRED_ALG_ES256,   COSE_ES256,   COSE_ESP256, 10, 32, 80 },
+    { CRED_ALG_ES256,   COSE_ES256,   COSE_ESP256, 32, 80 },
 #endif
 #ifdef HAVE_ED25519
-    { CRED_ALG_ED25519, COSE_EDDSA,   COSE_ED25519, 20, 32, 64 },
+    { CRED_ALG_ED25519, COSE_EDDSA,   COSE_ED25519, 32, 64 },
 #endif
 #ifdef HAVE_ECC384
-    { CRED_ALG_ES384,   COSE_ES384,   COSE_ESP384, 30, 48, 112 },
+    { CRED_ALG_ES384,   COSE_ES384,   COSE_ESP384, 48, 112 },
 #endif
 #ifdef HAVE_ECC521
-    { CRED_ALG_ES512,   COSE_ES512,   COSE_ESP512, 40, 66, 145 },
+    { CRED_ALG_ES512,   COSE_ES512,   COSE_ESP512, 66, 145 },
 #endif
 #ifdef WOLFSSL_HAVE_MLDSA
-    { CRED_ALG_MLDSA44, COSE_MLDSA44, 0, 50, 32, WC_MLDSA_44_SIG_SIZE },
-    { CRED_ALG_MLDSA65, COSE_MLDSA65, 0, 60, 32, WC_MLDSA_65_SIG_SIZE },
-    { CRED_ALG_MLDSA87, COSE_MLDSA87, 0, 70, 32, WC_MLDSA_87_SIG_SIZE },
+    { CRED_ALG_MLDSA44, COSE_MLDSA44, 0, 32, WC_MLDSA_44_SIG_SIZE },
+    { CRED_ALG_MLDSA65, COSE_MLDSA65, 0, 32, WC_MLDSA_65_SIG_SIZE },
+    { CRED_ALG_MLDSA87, COSE_MLDSA87, 0, 32, WC_MLDSA_87_SIG_SIZE },
 #endif
 };
 
 #define ALG_COUNT (sizeof(alg_table) / sizeof(alg_table[0]))
 
 #ifdef WOLFSSL_HAVE_MLDSA
-/* One instance, ~7.9 KB. The 2 KB core-0 stack cannot hold it and CTAP2
+/* One static instance saves ~7.9 KB of stack space. CTAP2
  * only ever has one credential key in flight.
  */
 static wc_MlDsaKey mldsa_slot;
@@ -102,19 +100,6 @@ const struct cred_alg *cred_alg_by_id(uint8_t id)
             return &alg_table[i];
     }
     return NULL;
-}
-
-const struct cred_alg *cred_alg_best(uint32_t mask)
-{
-    const struct cred_alg *best = NULL;
-    unsigned i;
-    for (i = 0; i < ALG_COUNT; i++) {
-        if ((mask & (1u << alg_table[i].id)) == 0)
-            continue;
-        if (best == NULL || alg_table[i].rank > best->rank)
-            best = &alg_table[i];
-    }
-    return best;
 }
 
 /* Expand the master secret into `len` bytes bound to this credential.

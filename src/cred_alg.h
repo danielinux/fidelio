@@ -61,8 +61,8 @@
 #define CRED_ALG_MLDSA65    6
 #define CRED_ALG_MLDSA87    7
 
-/* Credential ID: alg(1) || nonce(32) || tag(32). Defined here because both
- * the CTAP2 layer and the discoverable-credential store need the size.
+/* Credential ID: flags and algorithm (1 byte) || nonce(32) || tag(32).
+ * CTAP2 and the discoverable credential store share this layout.
  */
 #define CRED_ID_NONCE_SZ  32
 #define CRED_ID_TAG_SZ    32
@@ -83,7 +83,6 @@ struct cred_alg {
     uint8_t id;         /* CRED_ALG_*, as stored in the credential ID */
     int32_t cose;       /* COSE algorithm identifier */
     int32_t cose_alt;   /* fully-specified alias (RFC 9864), 0 if none */
-    uint8_t rank;       /* selection preference; higher is stronger */
     uint16_t priv_len;  /* private scalar / seed length in bytes */
     uint16_t sig_max;   /* upper bound on signature size */
 };
@@ -109,11 +108,6 @@ struct cred_key {
 /* Lookup. cose may be either the primary or the fully-specified alias. */
 const struct cred_alg *cred_alg_by_cose(int32_t cose);
 const struct cred_alg *cred_alg_by_id(uint8_t id);
-
-/* Highest-ranked algorithm present in `mask`, a bitmap of (1u << id).
- * Returns NULL if the mask names nothing supported.
- */
-const struct cred_alg *cred_alg_best(uint32_t mask);
 
 /* Iterate the supported set, for authenticatorGetInfo. */
 const struct cred_alg *cred_alg_at(unsigned idx);
