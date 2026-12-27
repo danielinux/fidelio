@@ -761,6 +761,10 @@ int parse_u2fhid_packet(const uint8_t *data)
         /* Init packet. Start a new buffer. */
         ip = (const struct u2fhid_init_packet *)gp;
         len = (uint16_t)((uint16_t)(ip->payload_len[0]) << 8U) + ip->payload_len[1];
+        /* A management continuation belongs to the initiating channel. */
+        if (ip->cid != U2F_Message.cid || (ip->hid_cmd & 0x7f) != CTAP_CMD_CBOR ||
+            !len || len > CTAP2_MAX_MSG_SIZE)
+            ctap2_cancel_enumeration();
         if (len > CTAP2_MAX_MSG_SIZE) {
             ctaphid_send_error(ip->cid, CTAPHID_ERR_INVALID_LEN);
             return EWRONGLEN;

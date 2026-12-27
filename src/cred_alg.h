@@ -64,6 +64,7 @@
 /* Credential ID: flags and algorithm (1 byte) || nonce(32) || tag(32).
  * CTAP2 and the discoverable credential store share this layout.
  */
+#define CRED_ID_RESIDENT  0x40 /* Requires an active entry in the vault. */
 #define CRED_ID_NONCE_SZ  32
 #define CRED_ID_TAG_SZ    32
 #define CRED_ID_LEN_MAX   (1 + CRED_ID_NONCE_SZ + CRED_ID_TAG_SZ)

@@ -13,6 +13,7 @@ or other external component is required.
 - Physical user presence through a push-button
 - PIN/UV protocols 2 and 1, with site-specific permissions for registration and sign-in
 - Up to 16 discoverable credentials, with one account per relying party
+- PIN-protected CTAP 2.1 credential management with standard FIDO tools
 - Unlimited non-discoverable credentials
 - The WebAuthn `hmac-secret` extension
 - ES256, Ed25519, ES384, ES512, ML-DSA-44, ML-DSA-65, and ML-DSA-87
@@ -27,8 +28,8 @@ support from both the client and the service.
 `authenticatorGetInfo` reports a maximum CTAP message size of 7,609 bytes,
 the capacity of one 64-byte HID initialization report and 128 continuation
 reports after headers. The authenticator supports selection by touch,
-credential exclusion and PIN-based user verification. It has no built-in
-biometric verification or credential management interface.
+credential exclusion, PIN-based user verification and credential management
+(`credMgmt`). It has no built-in biometric verification.
 
 ## Quick start
 
@@ -134,7 +135,9 @@ is set, creating a discoverable credential requires PIN verification.
 Non-discoverable registration can proceed with user presence alone when the
 service allows it. A CTAP 2.1 client can request a token restricted to one
 site and to registration, sign-in or both. Fidelio consumes the token when
-the user approves an operation. Unused tokens expire after 30 seconds.
+the user approves an operation. Tokens expire after 30 seconds.
+Fidelio alternates writes to two flash sectors to preserve the PIN state
+across interrupted updates.
 
 Three consecutive incorrect PIN entries require unplugging and reconnecting
 the key. The eight-attempt limit persists across power cycles. A successful
@@ -150,12 +153,43 @@ private key again. Their number is therefore not limited by flash capacity.
 Discoverable credentials must be found from the site name alone, so Fidelio
 stores them in a ChaCha20-Poly1305 sealed vault. The vault holds 16 sites.
 Fidelio is designed as a personal authenticator and stores one discoverable
-identity per relying party; creating another for the same site replaces the
-first. Use non-discoverable credentials if you need multiple accounts on one
-site.
+identity per relying party. Registering another for the same site replaces
+the first and invalidates its credential ID. Use non-discoverable credentials
+if you need multiple accounts on one site.
 
-PIN state and the credential vault are each written to alternating flash
-sectors so an interrupted update does not leave a partially written live copy.
+### Managing passkeys
+
+Set a PIN before managing passkeys. The standard CTAP 2.1 credential
+management permission allows a client to list sites, inspect passkeys,
+update account labels and delete passkeys. A token restricted to one site
+can only manage credentials for that site. Listing sites or checking total
+capacity requires a token with no site restriction.
+
+With `fido2-tools`, run `fido2-token -L` to identify Fidelio. Substitute
+its device path and your site's relying party ID below.
+
+```sh
+dev=/dev/hidrawN
+fido2-token -Ic "$dev"                  # Used and remaining slots
+fido2-token -Lr "$dev"                  # Site hashes and IDs
+fido2-token -L -k example.com "$dev"    # Passkey and user IDs for one site
+```
+
+Use the Base64 credential and user IDs from that site's listing. Updating
+a label leaves the user ID and key pair unchanged.
+
+```sh
+fido2-token -Sc -i "$credential_id" -k "$user_id" -n "$name" -p "$display_name" "$dev"
+```
+
+**Deletion is permanent.** Confirm you have another way to sign in before
+running `fido2-token -D -i "$credential_id" "$dev"`. Remove the old passkey
+from the service's account settings as well.
+
+With `libfido2` 1.17.0, listing individual credentials and exporting public
+keys works for ES256, ES384 and Ed25519. Its decoder lacks ES512 and ML-DSA
+support. The `python-fido2` 2.2.1 credential management API can enumerate
+all seven algorithms.
 
 ### Factory reset
 
@@ -220,11 +254,18 @@ stored profile incompatible and produces halt code 3 instead of silently
 deriving a different secret.
 
 Existing PINs, credential IDs and `hmac-secret` results remain usable after
-this upgrade. New registrations requesting `hmac-secret` distinguish verified
-and unverified use. They mark this in the authenticated credential ID and
-require firmware that understands the new flag. Avoid downgrading firmware
-after creating these credentials. Updating the firmware does not change
-attestation certificates already held by services.
+this upgrade. Older vaults stored only the hash of each site ID. Until a
+successful sign-in with PIN and button press saves the ID, `fido2-token -Lr`
+can show `(null)` alongside its hash. You can already list the site's passkey
+with `-L -k` if you know the original site ID.
+
+Vault writes alternate between two encrypted flash banks. Fidelio checks
+the first write in the new format before erasing the old sectors. **Avoid
+downgrading after an upgrade.** Older firmware cannot read the new vault
+or enforce deletions of older credentials. New passkeys and registrations
+that distinguish verified and unverified `hmac-secret` use also require
+firmware that understands their credential ID flags. An update does not
+change attestation certificates already held by services.
 
 ## LED halt codes
 
@@ -314,7 +355,8 @@ make -C tests run
 ```
 
 On Linux, the full host suite also exercises HID framing, U2F, packed
-attestation, both PIN protocols, scoped tokens and all credential algorithms.
+attestation, both PIN protocols, scoped tokens, credential management,
+vault migration and all credential algorithms.
 Use Python with `fido2` and `cryptography` versions that support ML-DSA
 (tested with `fido2` 2.2.1). The tests
 use simulated flash, time, button input and a synthetic device secret.

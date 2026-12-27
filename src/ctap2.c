@@ -61,6 +61,7 @@ extern void ForceZero(void* mem, word32 len);
 #define CTAP2_CMD_GET_INFO           0x04
 #define CTAP2_CMD_CLIENT_PIN         0x06
 #define CTAP2_CMD_RESET              0x07
+#define CTAP2_CMD_CREDENTIAL_MGMT    0x0A
 #define CTAP2_CMD_SELECTION          0x0B
 
 #define ECC_SZ    32
@@ -85,9 +86,8 @@ extern void ForceZero(void* mem, word32 len);
 
 /* Credential ID: flags and algorithm (1 byte) || nonce(32) || tag(32).
  *
- * Fidelio stores nothing per credential, so the ID must carry everything
- * needed to reconstruct the key: which algorithm it is, and the nonce that
- * salts the derivation. The tag is a MAC over both under the device master
+ * The ID carries the algorithm and the nonce used to derive the key.
+ * The tag is a MAC over both and the flags under the device master
  * secret, so an attacker can neither forge a credential for another relying
  * party nor rewrite the algorithm byte to force a downgrade to the weakest
  * one on offer. It is also checked before any key derivation runs, so a
@@ -107,7 +107,6 @@ extern void ForceZero(void* mem, word32 len);
  * 0/-1 convention used throughout this file.
  */
 
-/* Text strings in CTAP2 replies are all string literals. */
 static int cbor_put_text(WOLFCOSE_CBOR_CTX *c, const char *s)
 {
     return wc_CBOR_EncodeTstr(c, (const uint8_t *)s, strlen(s));
@@ -212,6 +211,7 @@ static uint32_t pin_cur_off = FLASH_PIN_A_OFF;
 #define PIN_AUTH_MAX_FAILS 3
 #define PIN_PERMISSION_MC  0x01
 #define PIN_PERMISSION_GA  0x02
+#define PIN_PERMISSION_CM  0x04
 #define PIN_USB_TIMEOUT_US 30000000ULL
 
 static struct {
@@ -221,6 +221,7 @@ static struct {
     uint8_t protocol;
     uint8_t permissions;
     uint8_t failures;
+    uint8_t next_rp; /* Zero unless a management enumeration is in progress. */
     bool bound;
 } token;
 static uint8_t pin_mismatches; /* three consecutive failures require power cycling */
@@ -229,6 +230,11 @@ static struct agreement {
     ecc_key key;
     bool valid;
 } agreements[2];
+
+void ctap2_cancel_enumeration(void)
+{
+    token.next_rp = 0;
+}
 
 static void pin_clear_token(void)
 {
@@ -465,13 +471,41 @@ static void pin_restore_retries(void)
     }
 }
 
+static int pin_verify_token(unsigned protocol, const uint8_t *auth,
+                            uint32_t auth_len, unsigned permission,
+                            const uint8_t *data, uint32_t len,
+                            const uint8_t *suffix, uint32_t suffix_len)
+{
+    uint8_t mac[HASH_SZ];
+    bool ok;
+    if (!protocol)
+        return CTAP2_ERR_MISSING_PARAMETER;
+    if (!pin_protocol_supported(protocol))
+        return CTAP2_ERR_INVALID_PARAMETER;
+
+    if (time_us_64() >= token.expires)
+        pin_clear_token();
+    if (token.protocol != protocol || !(token.permissions & permission))
+        return CTAP2_ERR_PIN_AUTH_INVALID;
+    ok = auth_len == pin_auth_len(protocol) &&
+         pin_mac(token.value, data, len, suffix, suffix_len, mac) == 0 &&
+         ct_memeq(mac, auth, auth_len);
+    ForceZero(mac, sizeof(mac));
+    if (!ok) {
+        /* Token verification is independent of persistent PIN retries. */
+        if (++token.failures >= PIN_AUTH_MAX_FAILS)
+            pin_clear_token();
+        return CTAP2_ERR_PIN_AUTH_INVALID;
+    }
+    token.failures = 0;
+    return 0;
+}
+
 static int pin_require_for_op(unsigned protocol, const uint8_t *auth,
                               uint32_t auth_len, const uint8_t *cdh,
                               const uint8_t *rp_hash, unsigned permission,
                               bool required, bool *verified)
 {
-    uint8_t mac[HASH_SZ];
-    bool ok;
     *verified = false;
     pin_state_load();
     /* CTAP 2.0 selection probe, before protocol or token validation. */
@@ -482,32 +516,18 @@ static int pin_require_for_op(unsigned protocol, const uint8_t *auth,
     }
     if (!auth)
         return required ? CTAP2_ERR_PIN_REQUIRED : CTAP2_ERR_SUCCESS;
-    if (!protocol)
-        return CTAP2_ERR_MISSING_PARAMETER;
-    if (!pin_protocol_supported(protocol))
-        return CTAP2_ERR_INVALID_PARAMETER;
+    int status = pin_verify_token(protocol, auth, auth_len, permission,
+                                  cdh, HASH_SZ, NULL, 0);
+    if (status)
+        return status;
+    if (token.bound && !ct_memeq(token.rp_hash, rp_hash, HASH_SZ))
+        return CTAP2_ERR_PIN_AUTH_INVALID;
 
-    if (time_us_64() >= token.expires)
-        pin_clear_token();
-    if (token.protocol != protocol || !(token.permissions & permission) ||
-        (token.bound && !ct_memeq(token.rp_hash, rp_hash, HASH_SZ)))
-        return CTAP2_ERR_PIN_AUTH_INVALID;
-    ok = auth_len == pin_auth_len(protocol) &&
-         pin_mac(token.value, cdh, HASH_SZ, NULL, 0, mac) == 0 &&
-         ct_memeq(mac, auth, auth_len);
-    ForceZero(mac, sizeof(mac));
-    if (!ok) {
-        /* Token verification is independent of persistent PIN retries. */
-        if (++token.failures >= PIN_AUTH_MAX_FAILS)
-            pin_clear_token();
-        return CTAP2_ERR_PIN_AUTH_INVALID;
-    }
     /* Legacy getPinToken binds to the first successfully authorized RP. */
     if (!token.bound) {
         memcpy(token.rp_hash, rp_hash, HASH_SZ);
         token.bound = true;
     }
-    token.failures = 0;
     *verified = true;
     return 0;
 }
@@ -540,13 +560,14 @@ static int cred_tag(uint8_t alg_id, const uint8_t *rpIdHash,
 /* Verify the RP binding before deriving a key or reporting an exclusion. */
 static const struct cred_alg *cred_check(const uint8_t *id, const uint8_t *rp_hash)
 {
-    const struct cred_alg *alg = cred_alg_by_id(id[0] & ~CRED_HMAC_UV_SEPARATE);
+    const struct cred_alg *alg = cred_alg_by_id(
+        id[0] & ~(CRED_HMAC_UV_SEPARATE | CRED_ID_RESIDENT));
     uint8_t tag[HASH_SZ];
     if (!alg || cred_tag(id[0], rp_hash, id + 1, tag) != 0)
         return NULL;
     bool ok = ct_memeq(tag, id + 1 + NONCE_SZ, HASH_SZ);
     ForceZero(tag, sizeof(tag));
-    return ok ? alg : NULL;
+    return ok && cred_store_active(id) ? alg : NULL;
 }
 
 /* hmac-secret's per-credential seed. Bound to the master secret rather than
@@ -579,15 +600,17 @@ static int derive_cred_random(const uint8_t *rpIdHash, const uint8_t *credId,
     return (ret == 0) ? 0 : -1;
 }
 
-static int build_credential_id(WC_RNG *rng, const struct cred_alg *alg, bool hmac_secret,
-                               const uint8_t *rpIdHash, uint8_t *credId,
+static int build_credential_id(WC_RNG *rng, const struct cred_alg *alg,
+                               bool hmac_secret, bool resident, const uint8_t *rpIdHash,
+                               uint8_t *credId,
                                uint16_t credIdCap, uint16_t *credIdLen)
 {
     if (credIdCap < CRED_ID_LEN)
         return -1;
     if (wc_RNG_GenerateBlock(rng, credId + 1, NONCE_SZ) != 0)
         return -1;
-    credId[0] = alg->id | (hmac_secret ? CRED_HMAC_UV_SEPARATE : 0);
+    credId[0] = alg->id | (hmac_secret ? CRED_HMAC_UV_SEPARATE : 0) |
+                (resident ? CRED_ID_RESIDENT : 0);
     if (cred_tag(credId[0], rpIdHash, credId + 1, credId + 1 + NONCE_SZ) != 0)
         return -1;
     *credIdLen = CRED_ID_LEN;
@@ -754,6 +777,11 @@ struct credential_list {
     const uint8_t *ids[CRED_LIST_MAX];
 };
 
+struct user_entity {
+    const uint8_t *id, *name, *display_name;
+    uint32_t id_len, name_len, display_name_len;
+};
+
 struct mc_params {
     const uint8_t *clientDataHash;
     uint32_t cdh_len;
@@ -766,10 +794,7 @@ struct mc_params {
     const uint8_t *pin_auth;
     uint32_t pin_auth_len;
     unsigned pin_protocol;
-    const uint8_t *user_handle;
-    uint32_t user_handle_len;
-    const uint8_t *user_name;
-    uint32_t user_name_len;
+    struct user_entity user;
     bool rk;
     bool hmac_secret;
     bool up;
@@ -806,6 +831,34 @@ struct ga_params {
  */
 #define LBL_TXT(s) (const uint8_t *)(s), (sizeof(s) - 1)
 
+static int parse_descriptor(WOLFCOSE_CBOR_CTX *c, const uint8_t **credential)
+{
+    const uint8_t *id = NULL, *type = NULL;
+    uint32_t fields, id_len = 0, type_len = 0;
+    if (cbor_read_map(c, &fields) != 0)
+        return -1;
+    for (unsigned j = 0; j < fields; j++) {
+        WOLFCOSE_CBOR_LABEL key;
+        if (wc_CBOR_DecodeLabel(c, &key) != 0)
+            return -1;
+        if (wc_CBOR_LabelIsInt(&key, 1) ||
+            wc_CBOR_LabelIsText(&key, LBL_TXT("type"))) {
+            if (type || cbor_read_text(c, &type, &type_len) != 0)
+                return -1;
+        } else if (wc_CBOR_LabelIsInt(&key, 2) ||
+                   wc_CBOR_LabelIsText(&key, LBL_TXT("id"))) {
+            if (id || cbor_read_bytes(c, &id, &id_len) != 0)
+                return -1;
+        } else if (wc_CBOR_Skip(c) != 0)
+            return -1;
+    }
+    if (!type || !id)
+        return -1;
+    *credential = type_len == 10 && memcmp(type, "public-key", 10) == 0 &&
+                  id_len == CRED_ID_LEN ? id : NULL;
+    return 0;
+}
+
 /* Keep pointers into the request. A nonempty allowList of foreign IDs
  * must remain distinct from an absent or empty allowList. */
 static int parse_credential_list(WOLFCOSE_CBOR_CTX *c, struct credential_list *list)
@@ -813,31 +866,82 @@ static int parse_credential_list(WOLFCOSE_CBOR_CTX *c, struct credential_list *l
     if (cbor_read_array(c, &list->count) != 0 || list->count > CRED_LIST_MAX)
         return -1;
     for (unsigned i = 0; i < list->count; i++) {
-        const uint8_t *id = NULL, *type = NULL;
-        uint32_t fields, id_len = 0, type_len = 0;
-        if (cbor_read_map(c, &fields) != 0)
+        if (parse_descriptor(c, &list->ids[i]) != 0)
             return -1;
-        for (unsigned j = 0; j < fields; j++) {
-            WOLFCOSE_CBOR_LABEL key;
-            if (wc_CBOR_DecodeLabel(c, &key) != 0)
-                return -1;
-            if (wc_CBOR_LabelIsInt(&key, 1) ||
-                wc_CBOR_LabelIsText(&key, LBL_TXT("type"))) {
-                if (cbor_read_text(c, &type, &type_len) != 0)
-                    return -1;
-            } else if (wc_CBOR_LabelIsInt(&key, 2) ||
-                       wc_CBOR_LabelIsText(&key, LBL_TXT("id"))) {
-                if (cbor_read_bytes(c, &id, &id_len) != 0)
-                    return -1;
-            } else if (wc_CBOR_Skip(c) != 0)
-                return -1;
-        }
-        if (!type || !id)
-            return -1;
-        list->ids[i] = type_len == 10 && memcmp(type, "public-key", 10) == 0 &&
-                       id_len == CRED_ID_LEN ? id : NULL;
     }
     return 0;
+}
+
+static int parse_user(WOLFCOSE_CBOR_CTX *c, struct user_entity *user)
+{
+    uint32_t fields;
+    if (cbor_read_map(c, &fields) != 0)
+        return -1;
+    for (unsigned i = 0; i < fields; ++i) {
+        const uint8_t *key;
+        uint32_t len;
+        if (cbor_read_text(c, &key, &len) != 0)
+            return -1;
+        if (len == 2 && memcmp(key, "id", 2) == 0) {
+            if (user->id || cbor_read_bytes(c, &user->id, &user->id_len) != 0)
+                return -1;
+        } else if (len == 4 && memcmp(key, "name", 4) == 0) {
+            if (user->name || cbor_read_text(c, &user->name, &user->name_len) != 0)
+                return -1;
+        } else if (len == 11 && memcmp(key, "displayName", 11) == 0) {
+            if (user->display_name ||
+                cbor_read_text(c, &user->display_name, &user->display_name_len) != 0)
+                return -1;
+        } else if (wc_CBOR_Skip(c) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+static void store_name(char *dst, const uint8_t *src, size_t len)
+{
+    memset(dst, 0, CRED_STORE_NAME_MAX + 1);
+    if (len > CRED_STORE_NAME_MAX) {
+        len = CRED_STORE_NAME_MAX;
+        while (len && (src[len] & 0xc0) == 0x80)
+            --len;
+    }
+    if (len)
+        memcpy(dst, src, len);
+}
+
+static void store_user_names(struct cred_record *rec, const struct user_entity *user)
+{
+    store_name(rec->user_name, user->name, user->name_len);
+    store_name(rec->display_name, user->display_name, user->display_name_len);
+}
+
+/* CTAP 2.1 section 6.8.7. Only the displayed ID is shortened. All lookups
+ * and authorizations use the hash of the complete RP ID. */
+static void store_rp_id(char *dst, const uint8_t *rp, size_t len)
+{
+    size_t max = CRED_STORE_RP_MAX;
+    if (len <= max) {
+        memcpy(dst, rp, len);
+        return;
+    }
+    const uint8_t *colon = memchr(rp, ':', len);
+    size_t prefix = colon ? (size_t)(colon - rp) + 1 : 0;
+    if (prefix > max) {
+        prefix = max;
+        while (prefix && (rp[prefix] & 0xc0) == 0x80)
+            --prefix;
+        memcpy(dst, rp, prefix);
+        return;
+    }
+    memcpy(dst, rp, prefix);
+    if (max - prefix >= 3) {
+        memcpy(dst + prefix, "\xe2\x80\xa6", 3);
+        size_t start = len - (max - prefix - 3);
+        while (start < len && (rp[start] & 0xc0) == 0x80)
+            ++start;
+        memcpy(dst + prefix + 3, rp + start, len - start);
+    }
 }
 
 /* Only CBOR booleans are valid option values. */
@@ -890,28 +994,10 @@ static int parse_makecred(const uint8_t *buf, uint16_t len, struct mc_params *ou
                 }
                 break;
             }
-            case 3: { /* user */
-                uint32_t mitems;
-                if (cbor_read_map(&c, &mitems) != 0)
+            case 3: /* user */
+                if (parse_user(&c, &out->user) != 0)
                     return -1;
-                for (uint32_t j = 0; j < mitems; j++) {
-                    const uint8_t *t; uint32_t tlen;
-                    if (cbor_read_text(&c, &t, &tlen) != 0)
-                        return -1;
-                    if (tlen == 2 && memcmp(t, "id", 2) == 0) {
-                        if (cbor_read_bytes(&c, &out->user_handle,
-                                            &out->user_handle_len) != 0)
-                            return -1;
-                    } else if (tlen == 4 && memcmp(t, "name", 4) == 0) {
-                        if (cbor_read_text(&c, &out->user_name,
-                                           &out->user_name_len) != 0)
-                            return -1;
-                    } else if (wc_CBOR_Skip(&c) != WOLFCOSE_SUCCESS) {
-                        return -1;
-                    }
-                }
                 break;
-            }
             case 4: { /* pubKeyCredParams */
                 uint32_t acount;
                 if (cbor_read_array(&c, &acount) != 0)
@@ -1022,9 +1108,9 @@ static int parse_makecred(const uint8_t *buf, uint16_t len, struct mc_params *ou
 
     if (!out->clientDataHash || out->cdh_len != HASH_SZ)
         return -1;
-    if (!out->rp_id || out->rp_id_len == 0)
+    if (!out->rp_id || out->rp_id_len == 0 || memchr(out->rp_id, 0, out->rp_id_len))
         return -1;
-    if (!out->user_handle || !out->user_handle_len || out->user_handle_len > CRED_STORE_USER_MAX)
+    if (!out->user.id || !out->user.id_len || out->user.id_len > CRED_STORE_USER_MAX)
         return -1;
     return c.idx == len ? 0 : -1;
 }
@@ -1185,7 +1271,7 @@ static int parse_getassert(const uint8_t *buf, uint16_t len, struct ga_params *o
 
     if (!out->clientDataHash || out->cdh_len != HASH_SZ)
         return -1;
-    if (!out->rp_id || out->rp_id_len == 0)
+    if (!out->rp_id || out->rp_id_len == 0 || memchr(out->rp_id, 0, out->rp_id_len))
         return -1;
     /* An absent allowList is not an error: it is how a relying party asks
      * for a discoverable credential. Only an explicitly present but
@@ -1266,10 +1352,12 @@ static int ctap2_write_getinfo(uint8_t *reply, uint16_t reply_max, uint16_t *rep
 
     /* 4: options map */
     if (wc_CBOR_EncodeUint(&c, 4) != 0) return -1;
-    if (wc_CBOR_EncodeMapStart(&c, 5) != 0) return -1;
+    if (wc_CBOR_EncodeMapStart(&c, 6) != 0) return -1;
     if (cbor_put_text(&c, "rk") != 0) return -1;
     if (cbor_put_bool(&c, true) != 0) return -1;
     if (cbor_put_text(&c, "up") != 0) return -1;
+    if (cbor_put_bool(&c, true) != 0) return -1;
+    if (cbor_put_text(&c, "credMgmt") != 0) return -1;
     if (cbor_put_bool(&c, true) != 0) return -1;
     /* CTAP2: true means a PIN is currently set, false means supported but
      * not yet configured. Reporting true unconditionally leaves a platform
@@ -1403,7 +1491,7 @@ static int ctap2_make_credential(const uint8_t *payload, uint16_t payload_len,
         return 0;
     }
 
-    if (build_credential_id(&rng, alg, params.hmac_secret, rpIdHash,
+    if (build_credential_id(&rng, alg, params.hmac_secret, params.rk, rpIdHash,
                             credId, sizeof(credId), &credIdLen) != 0) {
         wc_FreeRng(&rng);
         reply[0] = CTAP2_ERR_INVALID_COMMAND;
@@ -1484,20 +1572,16 @@ static int ctap2_make_credential(const uint8_t *payload, uint16_t payload_len,
         memcpy(rec.rp_id_hash, rpIdHash, HASH_SZ);
         memcpy(rec.cred_id, credId, credIdLen);
         rec.cred_id_len = (uint8_t)credIdLen;
-        memcpy(rec.user_id, params.user_handle, params.user_handle_len);
-        rec.user_id_len = (uint8_t)params.user_handle_len;
-        if (params.user_name && params.user_name_len > 0) {
-            uint32_t n = params.user_name_len;
-            if (n > CRED_STORE_NAME_MAX)
-                n = CRED_STORE_NAME_MAX;
-            memcpy(rec.user_name, params.user_name, n);
-            rec.user_name[n] = '\0';
-        }
-        if (cred_store_put(&rec) != 0) {
-            ForceZero(&rec, sizeof(rec));
-            ret = CTAP2_ERR_KEY_STORE_FULL; goto cleanup;
-        }
+        memcpy(rec.user_id, params.user.id, params.user.id_len);
+        rec.user_id_len = (uint8_t)params.user.id_len;
+        store_user_names(&rec, &params.user);
+        store_rp_id(rec.rp_id, params.rp_id, params.rp_id_len);
+        int saved = cred_store_put(&rec);
         ForceZero(&rec, sizeof(rec));
+        if (saved != 0) {
+            ret = saved == CRED_STORE_FULL ? CTAP2_ERR_KEY_STORE_FULL : CTAP2_ERR_OTHER;
+            goto cleanup;
+        }
     }
 
     *reply_len = (uint16_t)(c.idx + 1);
@@ -1604,7 +1688,7 @@ static int ctap2_get_assertion(const uint8_t *payload, uint16_t payload_len,
          * names. Never return a discoverable user handle without a touch. */
         if (!params.up)
             return write_error(CTAP2_ERR_UNSUPPORTED_OPTION, reply, reply_len);
-        disc = cred_store_get(rpIdHash, 0);
+        disc = cred_store_get(rpIdHash);
         if (disc && disc->cred_id_len == CRED_ID_LEN) {
             params.cred_id = disc->cred_id;
             alg = cred_check(params.cred_id, rpIdHash);
@@ -1704,6 +1788,17 @@ static int ctap2_get_assertion(const uint8_t *payload, uint16_t payload_len,
 ga_cleanup:
     wc_FreeRng(&rng);
     cred_key_free(&user_key);
+    /* Recover an old vault's missing RP label only after a successful
+     * verified sign-in with user presence. A failed save can be retried. */
+    if (!ret && pin_verified && params.up && !(params.cred_id[0] & CRED_ID_RESIDENT)) {
+        const struct cred_record *old = disc ? disc : cred_store_find(params.cred_id);
+        if (old && !old->rp_id[0]) {
+            struct cred_record rec = *old;
+            store_rp_id(rec.rp_id, params.rp_id, params.rp_id_len);
+            (void)cred_store_put(&rec);
+            ForceZero(&rec, sizeof(rec));
+        }
+    }
     if (ret != 0) {
         reply[0] = (ret > 0) ? (uint8_t)ret : CTAP2_ERR_NO_CREDENTIALS;
         *reply_len = 1;
@@ -1821,9 +1916,11 @@ static int pin_issue_token(const struct pin_request *p, const struct pin_keys *k
                 sizeof(token.value), &rng) != 0)
         goto done;
     if (p->command == PIN_GET_SCOPED_TOKEN) {
-        if (wc_Sha256Hash(p->rp, p->rp_len, token.rp_hash) != 0)
-            goto done;
-        token.bound = true;
+        if (p->rp) {
+            if (wc_Sha256Hash(p->rp, p->rp_len, token.rp_hash) != 0)
+                goto done;
+            token.bound = true;
+        }
         token.permissions = p->permissions;
     } else {
         token.permissions = PIN_PERMISSION_MC | PIN_PERMISSION_GA;
@@ -1888,9 +1985,10 @@ static int pin_process(const struct pin_request *p, WOLFCOSE_CBOR_CTX *reply,
             return CTAP2_ERR_MISSING_PARAMETER;
         if (!p->permissions)
             return CTAP2_ERR_INVALID_PARAMETER;
-        if (p->permissions & ~(PIN_PERMISSION_MC | PIN_PERMISSION_GA))
+        if (p->permissions & ~(PIN_PERMISSION_MC | PIN_PERMISSION_GA | PIN_PERMISSION_CM))
             return CTAP2_ERR_UNAUTHORIZED_PERMISSION;
-        if (!p->rp || !p->rp_len)
+        /* Management alone can request an unbound token to list RPs. */
+        if (!p->rp_len && (p->rp || p->permissions != PIN_PERMISSION_CM))
             return CTAP2_ERR_MISSING_PARAMETER;
     } else if (p->has_permissions || p->rp) {
         return CTAP2_ERR_INVALID_PARAMETER;
@@ -1977,6 +2075,238 @@ static int ctap2_client_pin(const uint8_t *payload, uint16_t payload_len,
     return 0;
 }
 
+/* authenticatorCredentialManagement (CTAP 2.1 section 6.8). */
+enum cm_command {
+    CM_METADATA = 1, CM_RPS_BEGIN, CM_RPS_NEXT, CM_CREDS_BEGIN,
+    CM_CREDS_NEXT, CM_DELETE, CM_UPDATE_USER
+};
+
+struct cm_request {
+    uint8_t cmd, protocol;
+    const uint8_t *params, *auth;
+    size_t params_len;
+    uint32_t auth_len;
+};
+
+static int parse_cm_request(const uint8_t *buf, size_t len, struct cm_request *p)
+{
+    WOLFCOSE_CBOR_CTX c;
+    uint32_t fields;
+    uint64_t key, last = 0, v;
+    wc_CBOR_DecoderInit(&c, buf, len);
+    if (cbor_read_map(&c, &fields) != 0)
+        return -1;
+    for (unsigned i = 0; i < fields; ++i) {
+        if (wc_CBOR_DecodeUint(&c, &key) != 0 || key <= last)
+            return -1;
+        last = key;
+        switch (key) {
+        case 1:
+        case 3:
+            if (wc_CBOR_DecodeUint(&c, &v) != 0 || v > UINT8_MAX)
+                return -1;
+            if (key == 1)
+                p->cmd = (uint8_t)v;
+            else
+                p->protocol = (uint8_t)v;
+            break;
+        case 2:
+            /* Authenticate the exact encoded subCommandParams. */
+            if (wc_CBOR_SkipItem(&c, &p->params, &p->params_len) != 0)
+                return -1;
+            break;
+        case 4:
+            if (cbor_read_bytes(&c, &p->auth, &p->auth_len) != 0)
+                return -1;
+            break;
+        default:
+            if (wc_CBOR_Skip(&c) != 0)
+                return -1;
+        }
+    }
+    return c.idx == len ? 0 : -1;
+}
+
+static int cm_write_rp(WOLFCOSE_CBOR_CTX *c, unsigned start)
+{
+    const struct cred_record *rec = NULL;
+    unsigned slot = start;
+    while (slot < CRED_STORE_SLOTS && !(rec = cred_store_at(slot)))
+        ++slot;
+    if (!rec)
+        return start ? CTAP2_ERR_NOT_ALLOWED : CTAP2_ERR_NO_CREDENTIALS;
+
+    /* Old vaults have only rpIdHash. The RP entity's id is optional. */
+    if (wc_CBOR_EncodeMapStart(c, start ? 2 : 3) ||
+        wc_CBOR_EncodeUint(c, 3) || wc_CBOR_EncodeMapStart(c, 1) ||
+        cbor_put_text(c, rec->rp_id[0] ? "id" : "name") ||
+        cbor_put_text(c, rec->rp_id[0] ? rec->rp_id : "Legacy RP") ||
+        wc_CBOR_EncodeUint(c, 4) || wc_CBOR_EncodeBstr(c, rec->rp_id_hash, HASH_SZ))
+        return CTAP2_ERR_OTHER;
+    if (!start && (wc_CBOR_EncodeUint(c, 5) || wc_CBOR_EncodeUint(c, cred_store_used())))
+        return CTAP2_ERR_OTHER;
+    while (++slot < CRED_STORE_SLOTS) {
+        if (cred_store_at(slot)) {
+            token.next_rp = (uint8_t)slot;
+            break;
+        }
+    }
+    return 0;
+}
+
+static int cm_write_credential(WOLFCOSE_CBOR_CTX *c, const struct cred_record *rec)
+{
+    const struct cred_alg *alg = cred_check(rec->cred_id, rec->rp_id_hash);
+    struct cred_key key = {0};
+    int ret;
+    if (!alg)
+        return CTAP2_ERR_OTHER;
+    if (wc_CBOR_EncodeMapStart(c, 4) ||
+        wc_CBOR_EncodeUint(c, 6) ||
+        wc_CBOR_EncodeMapStart(c, 1 + !!rec->user_name[0] + !!rec->display_name[0]) ||
+        cbor_put_text(c, "id") || wc_CBOR_EncodeBstr(c, rec->user_id, rec->user_id_len))
+        return CTAP2_ERR_OTHER;
+    if (rec->user_name[0] &&
+        (cbor_put_text(c, "name") || cbor_put_text(c, rec->user_name)))
+        return CTAP2_ERR_OTHER;
+    if (rec->display_name[0] &&
+        (cbor_put_text(c, "displayName") || cbor_put_text(c, rec->display_name)))
+        return CTAP2_ERR_OTHER;
+    if (wc_CBOR_EncodeUint(c, 7) || wc_CBOR_EncodeMapStart(c, 2) ||
+        cbor_put_text(c, "id") || wc_CBOR_EncodeBstr(c, rec->cred_id, rec->cred_id_len) ||
+        cbor_put_text(c, "type") || cbor_put_text(c, "public-key") ||
+        wc_CBOR_EncodeUint(c, 8))
+        return CTAP2_ERR_OTHER;
+
+    ret = cred_alg_derive(alg, device_get_secret(), rec->rp_id_hash, rec->cred_id + 1, &key);
+    if (!ret)
+        ret = cred_alg_pubkey_cose(&key, c);
+    cred_key_free(&key);
+    if (ret || wc_CBOR_EncodeUint(c, 9) || wc_CBOR_EncodeUint(c, 1))
+        return CTAP2_ERR_OTHER;
+    return 0;
+}
+
+static int cm_for_rp(const struct cm_request *p, WOLFCOSE_CBOR_CTX *reply)
+{
+    WOLFCOSE_CBOR_CTX c;
+    uint64_t key, last = 0;
+    uint32_t fields, hash_len = 0;
+    const uint8_t *hash = NULL, *id = NULL;
+    bool descriptor = false;
+    struct user_entity user = {0};
+    const struct cred_record *rec;
+
+    wc_CBOR_DecoderInit(&c, p->params, p->params_len);
+    if (cbor_read_map(&c, &fields) != 0)
+        return CTAP2_ERR_INVALID_CBOR;
+    for (unsigned i = 0; i < fields; ++i) {
+        if (wc_CBOR_DecodeUint(&c, &key) != 0 || key <= last)
+            return CTAP2_ERR_INVALID_CBOR;
+        last = key;
+        if (key == 1) {
+            if (cbor_read_bytes(&c, &hash, &hash_len) != 0)
+                return CTAP2_ERR_INVALID_CBOR;
+        } else if (key == 2) {
+            if (parse_descriptor(&c, &id) != 0)
+                return CTAP2_ERR_INVALID_CBOR;
+            descriptor = true;
+        } else if (key == 3) {
+            if (parse_user(&c, &user) != 0)
+                return CTAP2_ERR_INVALID_CBOR;
+        } else if (wc_CBOR_Skip(&c) != 0)
+            return CTAP2_ERR_INVALID_CBOR;
+    }
+    if (p->cmd == CM_CREDS_BEGIN) {
+        if (!hash)
+            return CTAP2_ERR_MISSING_PARAMETER;
+        if (hash_len != HASH_SZ)
+            return CTAP2_ERR_INVALID_PARAMETER;
+        if (token.bound && !ct_memeq(token.rp_hash, hash, HASH_SZ))
+            return CTAP2_ERR_PIN_AUTH_INVALID;
+        rec = cred_store_get(hash);
+        return rec ? cm_write_credential(reply, rec) : CTAP2_ERR_NO_CREDENTIALS;
+    }
+
+    if (!descriptor || (p->cmd == CM_UPDATE_USER && !user.id))
+        return CTAP2_ERR_MISSING_PARAMETER;
+    rec = id ? cred_store_find(id) : NULL;
+    if (!rec)
+        return CTAP2_ERR_NO_CREDENTIALS;
+    if (token.bound && !ct_memeq(token.rp_hash, rec->rp_id_hash, HASH_SZ))
+        return CTAP2_ERR_PIN_AUTH_INVALID;
+    if (p->cmd == CM_DELETE)
+        return cred_store_delete(rec) == 0 ? 0 : CTAP2_ERR_OTHER;
+    if (user.id_len != rec->user_id_len || !ct_memeq(user.id, rec->user_id, user.id_len))
+        return CTAP2_ERR_INVALID_PARAMETER;
+
+    struct cred_record updated = *rec;
+    store_user_names(&updated, &user);
+    int status = cred_store_put(&updated);
+    ForceZero(&updated, sizeof(updated));
+    return status == 0 ? 0 : CTAP2_ERR_OTHER;
+}
+
+static int cm_process(const struct cm_request *p, unsigned next_rp,
+                      WOLFCOSE_CBOR_CTX *reply)
+{
+    if (!p->cmd)
+        return CTAP2_ERR_MISSING_PARAMETER;
+    if (p->cmd > CM_UPDATE_USER)
+        return CTAP2_ERR_INVALID_SUBCOMMAND;
+    /* There is exactly one discoverable credential per RP. */
+    if (p->cmd == CM_CREDS_NEXT)
+        return CTAP2_ERR_NOT_ALLOWED;
+    if (p->cmd == CM_RPS_NEXT) {
+        if (!next_rp || time_us_64() >= token.expires)
+            return CTAP2_ERR_NOT_ALLOWED;
+        return cm_write_rp(reply, next_rp);
+    }
+
+    if (!p->auth)
+        return CTAP2_ERR_PIN_REQUIRED;
+    bool global = p->cmd == CM_METADATA || p->cmd == CM_RPS_BEGIN;
+    if (!global && !p->params)
+        return CTAP2_ERR_MISSING_PARAMETER;
+    if (global && p->params)
+        return CTAP2_ERR_INVALID_PARAMETER;
+    int status = pin_verify_token(p->protocol, p->auth, p->auth_len, PIN_PERMISSION_CM,
+                                  &p->cmd, 1, p->params, p->params_len);
+    if (status)
+        return status;
+    if (global && token.bound)
+        return CTAP2_ERR_PIN_AUTH_INVALID;
+    if (cred_store_load() != 0)
+        return CTAP2_ERR_OTHER;
+    if (p->cmd == CM_METADATA) {
+        unsigned used = cred_store_used();
+        if (wc_CBOR_EncodeMapStart(reply, 2) ||
+            wc_CBOR_EncodeUint(reply, 1) || wc_CBOR_EncodeUint(reply, used) ||
+            wc_CBOR_EncodeUint(reply, 2) || wc_CBOR_EncodeUint(reply, CRED_STORE_SLOTS - used))
+            return CTAP2_ERR_OTHER;
+        return 0;
+    }
+    if (p->cmd == CM_RPS_BEGIN)
+        return cm_write_rp(reply, 0);
+    return cm_for_rp(p, reply);
+}
+
+static int ctap2_credential_mgmt(const uint8_t *payload, uint16_t len, unsigned next_rp,
+                                 uint8_t *reply, uint16_t reply_max, uint16_t *reply_len)
+{
+    struct cm_request p = {0};
+    WOLFCOSE_CBOR_CTX c;
+    if (parse_cm_request(payload + 1, len - 1, &p) != 0)
+        return write_error(CTAP2_ERR_INVALID_CBOR, reply, reply_len);
+    wc_CBOR_EncoderInit(&c, reply + 1, reply_max - 1);
+    int status = cm_process(&p, next_rp, &c);
+    if (status)
+        return write_error(status, reply, reply_len);
+    reply[0] = CTAP2_ERR_SUCCESS;
+    *reply_len = (uint16_t)(1 + c.idx);
+    return 0;
+}
+
 void ctap2_reset_state(void)
 {
     pin_state_reset();
@@ -1990,6 +2320,8 @@ int ctap2_handle_cbor(const uint8_t *payload, uint16_t payload_len,
     if (!payload || !reply || !reply_len || payload_len == 0 || reply_max < 1)
         return -1;
 
+    unsigned next_rp = token.next_rp;
+    ctap2_cancel_enumeration();
     if (payload_len > CTAP2_MAX_MSG_SIZE)
         return write_error(CTAP2_ERR_INVALID_LENGTH, reply, reply_len);
     uint8_t cmd = payload[0];
@@ -2002,6 +2334,8 @@ int ctap2_handle_cbor(const uint8_t *payload, uint16_t payload_len,
             return ctap2_write_getinfo(reply, reply_max, reply_len);
         case CTAP2_CMD_CLIENT_PIN:
             return ctap2_client_pin(payload, payload_len, reply, reply_max, reply_len);
+        case CTAP2_CMD_CREDENTIAL_MGMT:
+            return ctap2_credential_mgmt(payload, payload_len, next_rp, reply, reply_max, reply_len);
         case CTAP2_CMD_SELECTION:
             return write_error(indicator_wait_for_button(0x20, 0x20, 0) ?
                                CTAP2_ERR_SUCCESS : CTAP2_ERR_USER_ACTION_TIMEOUT,

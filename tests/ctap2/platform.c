@@ -14,6 +14,9 @@ _Alignas(8) uint8_t test_flash[2u * 1024u * 1024u];
 static uint8_t secret[32];
 uint64_t test_time_us;
 int test_touch = 1;
+int test_partial_write;
+
+void test_reset_seed(void) { memset(secret, 0, sizeof(secret)); }
 
 uint64_t time_us_64(void) { return test_time_us; }
 const uint8_t *puf_master_secret(void) { return secret; }
@@ -29,6 +32,10 @@ void fidelio_flash_erase(uint32_t off, uint32_t len)
 void fidelio_flash_program(uint32_t off, const void *buf, uint32_t len)
 {
     assert((size_t)off + len <= sizeof(test_flash));
+    if (test_partial_write && len > FLASH_SECTOR_SIZE) {
+        len = FLASH_SECTOR_SIZE;
+        test_partial_write = 0;
+    }
     memcpy(test_flash + off, buf, len);
 }
 bool indicator_wait_for_button(uint16_t r, uint16_t g, uint16_t b)

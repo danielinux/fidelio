@@ -16,6 +16,7 @@
  * along with this program; if not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <stddef.h>
 #include <string.h>
 #include "pico/stdlib.h"
 #include "hardware/flash.h"
@@ -30,31 +31,35 @@
 
 extern void ForceZero(void* mem, word32 len);
 
-/* Two sectors, written alternately. A sector must be erased before it can be
- * reprogrammed, and a power cut inside that window would otherwise destroy the
- * only copy of every discoverable credential. Alternating means the previous
- * sealed copy survives; the AEAD tag already rejects a half-written one, so no
- * separate integrity marker is needed here.
- */
-#define FLASH_VAULT_A_OFF 0x74000
-#define FLASH_VAULT_B_OFF 0x77000
+/* Keep both original sectors intact until the first verified save. The new
+ * banks hold the RP IDs and user entities used by credential management.
+ * Alternate banks so a power cut always leaves the last committed copy. */
+#define LEGACY_A_OFF      0x74000
+#define LEGACY_B_OFF      0x77000
+#define LEGACY_MAGIC      0x46564C54u /* FVLT */
+#define FLASH_VAULT_A_OFF 0x78000
+#define FLASH_VAULT_B_OFF 0x7B000
+#define VAULT_BANK_SIZE   (3 * FLASH_SECTOR_SIZE)
 #define VAULT_ADDR(off)   ((const uint8_t *)(XIP_BASE + (off)))
-#define VAULT_MAGIC       0x46564C54u /* 'FVLT' */
+#define VAULT_MAGIC       0x46564C32u /* FVL2 */
 
-/* Header is stored in the clear; only `slots` is sealed.
- *
- * `version` is the key-derivation input and increases on every write, so each
- * save uses a key that has never been used before. That makes nonce reuse --
- * the failure mode that breaks Poly1305 catastrophically -- structurally
- * impossible rather than merely unlikely, and it means a key recovered from
- * one version is useless against any other.
- *
- * The header is passed as additional authenticated data so the ciphertext is
- * bound to the version it was sealed under. That is ordinary AEAD hygiene, not
- * rollback protection: an attacker who can rewrite flash already has physical
- * control of the device, which is a tamper-detection problem rather than a
- * cryptographic one.
- */
+/* The old format ended after the first 32 bytes of user_name and a NUL. */
+#define LEGACY_RECORD_SIZE 196
+#define LEGACY_SIZE (CRED_STORE_SLOTS * LEGACY_RECORD_SIZE)
+_Static_assert(offsetof(struct cred_record, user_name) + 33 == LEGACY_RECORD_SIZE,
+               "legacy record prefix changed");
+
+struct vault_data {
+    struct cred_record slots[CRED_STORE_SLOTS];
+    /* Older resident IDs use the same format as stateless IDs. Keep their
+     * authenticated tags on deletion or replacement to revoke explicit
+     * allowList use too. Only the original 16 slots can ever need this. */
+    uint8_t retired[CRED_STORE_SLOTS][CRED_ID_TAG_SZ];
+    uint8_t retired_count;
+};
+
+/* The header through the nonce is authenticated as associated data.
+ * The generation selects the key and orders the two copies on boot. */
 struct vault_header {
     uint32_t magic;
     uint32_t version;
@@ -64,15 +69,21 @@ struct vault_header {
     uint8_t  reserved[2];
 };
 
-static struct cred_record slots[CRED_STORE_SLOTS];
+static struct vault_data vault;
 static uint32_t vault_version;
 static bool vault_loaded;
-static uint32_t vault_cur_off = FLASH_VAULT_A_OFF;
+static uint32_t vault_cur_off;
 
-#define VAULT_PAYLOAD_SZ ((uint16_t)sizeof(slots))
-#define VAULT_TOTAL_SZ   (sizeof(struct vault_header) + VAULT_PAYLOAD_SZ)
+/* Reuse the encryption buffer for legacy decoding. Keep it off the stack. */
+static struct {
+    struct vault_header header;
+    uint8_t payload[sizeof(vault)];
+} vault_page;
+_Static_assert(sizeof(vault_page) <= VAULT_BANK_SIZE, "vault exceeds flash bank");
+_Static_assert(FLASH_VAULT_A_OFF + VAULT_BANK_SIZE <= FLASH_VAULT_B_OFF,
+               "overlapping flash banks");
 
-static int vault_key(uint32_t version, uint8_t *key_out)
+static int vault_key(uint32_t version, bool legacy, uint8_t *key_out)
 {
     const uint8_t *secret = device_get_secret();
     uint8_t info[16 + 4];
@@ -86,7 +97,7 @@ static int vault_key(uint32_t version, uint8_t *key_out)
     ver_be[2] = (uint8_t)(version >> 8);
     ver_be[3] = (uint8_t)version;
 
-    memcpy(info, "fidelio-rk-db", 13);
+    memcpy(info, legacy ? "fidelio-rk-db" : "fidelio-rk-v2", 13);
     memcpy(info + 13, ver_be, 4);
 
     ret = wc_HKDF_Expand(WC_SHA256, secret, WC_PUF_KEY_SZ, info, 13 + 4,
@@ -95,212 +106,263 @@ static int vault_key(uint32_t version, uint8_t *key_out)
     return (ret == 0) ? 0 : -1;
 }
 
-/* Try one sector. Returns 0 and fills `slots` if it authenticates. */
-static int vault_try(uint32_t off)
+static const struct vault_header *header_at(uint32_t off)
 {
-    const struct vault_header *h = (const struct vault_header *)VAULT_ADDR(off);
-    const uint8_t *ct = VAULT_ADDR(off) + sizeof(struct vault_header);
+    return (const struct vault_header *)VAULT_ADDR(off);
+}
+
+static void import_legacy(void)
+{
+    memset(&vault, 0, sizeof(vault));
+    for (unsigned i = 0; i < CRED_STORE_SLOTS; ++i) {
+        struct cred_record *r = &vault.slots[i];
+        memcpy(r, vault_page.payload + i * LEGACY_RECORD_SIZE, LEGACY_RECORD_SIZE);
+
+        /* Old firmware could cut a multibyte character at byte 32. */
+        size_t n = 32;
+        while (n && ((uint8_t)r->user_name[n - 1] & 0xc0) == 0x80)
+            --n;
+        if (n && (uint8_t)r->user_name[n - 1] >= 0xc0) {
+            uint8_t b = r->user_name[n - 1];
+            if (n + (b < 0xe0 ? 1 : b < 0xf0 ? 2 : 3) > 32)
+                r->user_name[n - 1] = 0;
+        }
+    }
+}
+
+static int vault_try(uint32_t off, bool legacy)
+{
+    const struct vault_header *h = header_at(off);
+    const uint8_t *ct = VAULT_ADDR(off) + sizeof(*h);
     uint8_t key[CHACHA20_POLY1305_AEAD_KEYSIZE];
+    size_t size = legacy ? LEGACY_SIZE : sizeof(vault);
     int ret;
 
-    if (h->magic != VAULT_MAGIC || h->payload_len != VAULT_PAYLOAD_SZ)
-        return -1;
-    if (vault_key(h->version, key) != 0)
+    if (h->magic != (legacy ? LEGACY_MAGIC : VAULT_MAGIC) ||
+        h->payload_len != size || vault_key(h->version, legacy, key) != 0)
         return -1;
 
-    ret = wc_ChaCha20Poly1305_Decrypt(key, h->nonce,
-                                      (const byte *)h, offsetof(struct vault_header, tag),
-                                      ct, VAULT_PAYLOAD_SZ,
-                                      h->tag, (byte *)slots);
+    ret = wc_ChaCha20Poly1305_Decrypt(key, h->nonce, (const byte *)h,
+                  offsetof(struct vault_header, tag), ct, size, h->tag,
+                  legacy ? vault_page.payload : (byte *)&vault);
     ForceZero(key, sizeof(key));
-    if (ret != 0) {
-        /* Tampered, torn mid-write, or sealed under a master secret this
-         * device no longer has. Never serve a partially decrypted buffer. */
-        memset(slots, 0, sizeof(slots));
-        return -1;
+    if (legacy) {
+        if (ret == 0)
+            import_legacy();
+        ForceZero(&vault_page, sizeof(vault_page));
     }
+    if (ret != 0 || vault.retired_count > CRED_STORE_SLOTS)
+        goto invalid;
+    for (unsigned i = 0; i < CRED_STORE_SLOTS; ++i) {
+        const struct cred_record *r = &vault.slots[i];
+        if ((r->cred_id_len && r->cred_id_len != CRED_ID_LEN_MAX) ||
+            r->user_id_len > CRED_STORE_USER_MAX || r->user_name[CRED_STORE_NAME_MAX] ||
+            r->display_name[CRED_STORE_NAME_MAX] || r->rp_id[CRED_STORE_RP_MAX])
+            goto invalid;
+    }
+    vault_cur_off = off;
+    vault_version = h->version;
     return 0;
+invalid:
+    ForceZero(&vault, sizeof(vault));
+    return -1;
+}
+
+static int load_pair(uint32_t a, uint32_t b, bool legacy)
+{
+    if ((int32_t)(header_at(b)->version - header_at(a)->version) > 0) {
+        uint32_t tmp = a;
+        a = b;
+        b = tmp;
+    }
+    return vault_try(a, legacy) == 0 ? 0 : vault_try(b, legacy);
 }
 
 int cred_store_load(void)
 {
-    const struct vault_header *ha = (const struct vault_header *)VAULT_ADDR(FLASH_VAULT_A_OFF);
-    const struct vault_header *hb = (const struct vault_header *)VAULT_ADDR(FLASH_VAULT_B_OFF);
-    uint32_t first, second;
-
     if (vault_loaded)
         return 0;
 
-    memset(slots, 0, sizeof(slots));
-    vault_version = 0;
-
-    /* Newest first, falling back to the older copy if the newest is torn. */
-    if (ha->magic == VAULT_MAGIC && hb->magic == VAULT_MAGIC) {
-        bool a_newer = (int32_t)(ha->version - hb->version) > 0;
-        first = a_newer ? FLASH_VAULT_A_OFF : FLASH_VAULT_B_OFF;
-        second = a_newer ? FLASH_VAULT_B_OFF : FLASH_VAULT_A_OFF;
-    } else {
-        first = (ha->magic == VAULT_MAGIC) ? FLASH_VAULT_A_OFF : FLASH_VAULT_B_OFF;
-        second = (first == FLASH_VAULT_A_OFF) ? FLASH_VAULT_B_OFF : FLASH_VAULT_A_OFF;
+    if (load_pair(FLASH_VAULT_A_OFF, FLASH_VAULT_B_OFF, false) != 0 &&
+        load_pair(LEGACY_A_OFF, LEGACY_B_OFF, true) != 0) {
+        /* Do not overwrite an existing vault that failed authentication. */
+        if (header_at(FLASH_VAULT_A_OFF)->magic == VAULT_MAGIC ||
+            header_at(FLASH_VAULT_B_OFF)->magic == VAULT_MAGIC ||
+            header_at(LEGACY_A_OFF)->magic == LEGACY_MAGIC ||
+            header_at(LEGACY_B_OFF)->magic == LEGACY_MAGIC)
+            return -1;
+        memset(&vault, 0, sizeof(vault));
+        vault_cur_off = FLASH_VAULT_B_OFF;
+        vault_version = 0;
     }
-
-    if (vault_try(first) == 0) {
-        vault_cur_off = first;
-    } else if (vault_try(second) == 0) {
-        vault_cur_off = second;
-    } else {
-        /* Neither copy is usable. An absent vault is simply an empty one. */
-        vault_cur_off = FLASH_VAULT_B_OFF; /* first save lands in A */
-        vault_loaded = true;
-        return 0;
-    }
-
-    vault_version = ((const struct vault_header *)VAULT_ADDR(vault_cur_off))->version;
     vault_loaded = true;
     return 0;
 }
 
-/* Static, not automatic: core 0's stack is 2 KB and this buffer is larger
- * than that. Scrubbed before every return.
- */
-static uint8_t vault_page[VAULT_TOTAL_SZ];
+static void erase_legacy(void)
+{
+    fidelio_flash_erase(LEGACY_A_OFF, FLASH_SECTOR_SIZE);
+    fidelio_flash_erase(LEGACY_B_OFF, FLASH_SECTOR_SIZE);
+}
+
+void cred_store_unload(void)
+{
+    ForceZero(&vault, sizeof(vault));
+    vault_loaded = false;
+}
 
 static int vault_save(void)
 {
-    uint8_t *page = vault_page;
-    struct vault_header *h = (struct vault_header *)page;
-    uint8_t *ct = page + sizeof(struct vault_header);
+    struct vault_header *h = &vault_page.header;
+    uint32_t target = vault_cur_off == FLASH_VAULT_A_OFF
+                      ? FLASH_VAULT_B_OFF : FLASH_VAULT_A_OFF;
     uint8_t key[CHACHA20_POLY1305_AEAD_KEYSIZE];
     WC_RNG rng;
-    int ret = -1;
+    int ret;
 
-    memset(page, 0, sizeof(vault_page));
+    memset(&vault_page, 0, sizeof(vault_page));
     h->magic = VAULT_MAGIC;
     h->version = vault_version + 1;
-    h->payload_len = VAULT_PAYLOAD_SZ;
-
-    if (wc_InitRng(&rng) != 0) {
-        ForceZero(vault_page, sizeof(vault_page));
-        return -1;
-    }
-    if (wc_RNG_GenerateBlock(&rng, h->nonce, sizeof(h->nonce)) != 0) {
-        wc_FreeRng(&rng);
-        ForceZero(vault_page, sizeof(vault_page));
-        return -1;
-    }
+    h->payload_len = sizeof(vault);
+    if (wc_InitRng(&rng) != 0)
+        goto fail;
+    ret = wc_RNG_GenerateBlock(&rng, h->nonce, sizeof(h->nonce));
     wc_FreeRng(&rng);
+    if (ret != 0 || vault_key(h->version, false, key) != 0)
+        goto fail;
 
-    if (vault_key(h->version, key) != 0) {
-        ForceZero(vault_page, sizeof(vault_page));
-        return -1;
-    }
-
-    ret = wc_ChaCha20Poly1305_Encrypt(key, h->nonce,
-                                      (const byte *)h, offsetof(struct vault_header, tag),
-                                      (const byte *)slots, VAULT_PAYLOAD_SZ,
-                                      ct, h->tag);
+    ret = wc_ChaCha20Poly1305_Encrypt(key, h->nonce, (const byte *)h,
+                  offsetof(struct vault_header, tag), (const byte *)&vault,
+                  sizeof(vault), vault_page.payload, h->tag);
     ForceZero(key, sizeof(key));
-    if (ret != 0) {
-        ForceZero(vault_page, sizeof(vault_page));
-        return -1;
-    }
-
-    {
-        uint32_t target = (vault_cur_off == FLASH_VAULT_A_OFF)
-                          ? FLASH_VAULT_B_OFF : FLASH_VAULT_A_OFF;
-        fidelio_flash_erase(target, FLASH_SECTOR_SIZE);
-        fidelio_flash_program(target, page, sizeof(vault_page));
-        vault_cur_off = target;
-    }
-    ForceZero(vault_page, sizeof(vault_page));
-
-    vault_version++;
+    if (ret != 0)
+        goto fail;
+    /* Commit the page containing the header last. This also lets a blank
+     * device retry its very first save if the payload write is interrupted. */
+    const uint8_t *tail = (const uint8_t *)&vault_page + FLASH_PAGE_SIZE;
+    uint32_t tail_len = sizeof(vault_page) - FLASH_PAGE_SIZE;
+    fidelio_flash_erase(target, VAULT_BANK_SIZE);
+    fidelio_flash_program(target + FLASH_PAGE_SIZE, tail, tail_len);
+    if (memcmp(VAULT_ADDR(target + FLASH_PAGE_SIZE), tail, tail_len) != 0)
+        goto fail;
+    fidelio_flash_program(target, &vault_page, FLASH_PAGE_SIZE);
+    if (memcmp(VAULT_ADDR(target), &vault_page, FLASH_PAGE_SIZE) != 0)
+        goto fail;
+    if (header_at(LEGACY_A_OFF)->magic == LEGACY_MAGIC ||
+        header_at(LEGACY_B_OFF)->magic == LEGACY_MAGIC)
+        erase_legacy();
+    vault_cur_off = target;
+    vault_version = h->version;
+    ForceZero(&vault_page, sizeof(vault_page));
     return 0;
+fail:
+    /* Discard uncommitted changes. The next operation reloads from flash. */
+    ForceZero(&vault_page, sizeof(vault_page));
+    cred_store_unload();
+    return -1;
 }
 
-int cred_store_put(const struct cred_record *rec)
+const struct cred_record *cred_store_at(unsigned slot)
 {
-    int free_slot = -1;
-    unsigned i;
-
-    if (rec == NULL)
-        return -1;
-    if (cred_store_load() != 0)
-        return -1;
-
-    /* One discoverable credential per relying party, replacing any previous
-     * one for that site.
-     *
-     * Fidelio is a personal authenticator holding a single identity, so
-     * "another account on the same site" is not a supported case. Enforcing
-     * that here keeps numberOfCredentials at one for every assertion, which
-     * is what makes authenticatorGetNextAssertion (0x08) unnecessary rather
-     * than merely unimplemented: the platform only issues it when the
-     * authenticator reports more than one credential.
-     *
-     * The trade-off is deliberate and worth knowing: registering a second
-     * account at a site that already has a credential replaces the first,
-     * and access to the earlier account is lost. Non-discoverable
-     * credentials are unaffected -- the relying party names which one it
-     * wants in the allowList, so any number may coexist.
-     */
-    for (i = 0; i < CRED_STORE_SLOTS; i++) {
-        if (slots[i].cred_id_len == 0) {
-            if (free_slot < 0)
-                free_slot = (int)i;
-            continue;
-        }
-        if (memcmp(slots[i].rp_id_hash, rec->rp_id_hash, 32) == 0) {
-            free_slot = (int)i;
-            break;
-        }
-    }
-    if (free_slot < 0)
-        return -1; /* full */
-
-    slots[free_slot] = *rec;
-    return vault_save();
+    if (slot >= CRED_STORE_SLOTS || cred_store_load() || !vault.slots[slot].cred_id_len)
+        return NULL;
+    return &vault.slots[slot];
 }
 
-const struct cred_record *cred_store_get(const uint8_t *rp_id_hash,
-                                         unsigned index)
+unsigned cred_store_used(void)
 {
-    unsigned i, seen = 0;
+    unsigned used = 0;
+    for (unsigned i = 0; i < CRED_STORE_SLOTS; ++i)
+        if (cred_store_at(i))
+            ++used;
+    return used;
+}
 
+const struct cred_record *cred_store_get(const uint8_t *rp_id_hash)
+{
     if (cred_store_load() != 0)
         return NULL;
-    for (i = 0; i < CRED_STORE_SLOTS; i++) {
-        if (slots[i].cred_id_len == 0)
-            continue;
-        if (memcmp(slots[i].rp_id_hash, rp_id_hash, 32) != 0)
-            continue;
-        if (seen == index)
-            return &slots[i];
-        seen++;
+    for (unsigned i = 0; i < CRED_STORE_SLOTS; ++i) {
+        const struct cred_record *r = cred_store_at(i);
+        if (r && memcmp(r->rp_id_hash, rp_id_hash, 32) == 0)
+            return r;
     }
     return NULL;
 }
 
-unsigned cred_store_count(const uint8_t *rp_id_hash)
+const struct cred_record *cred_store_find(const uint8_t *id)
 {
-    unsigned i, n = 0;
-
     if (cred_store_load() != 0)
-        return 0;
-    for (i = 0; i < CRED_STORE_SLOTS; i++) {
-        if (slots[i].cred_id_len != 0 &&
-            memcmp(slots[i].rp_id_hash, rp_id_hash, 32) == 0)
-            n++;
+        return NULL;
+    for (unsigned i = 0; i < CRED_STORE_SLOTS; ++i) {
+        const struct cred_record *r = cred_store_at(i);
+        if (r && memcmp(r->cred_id, id, CRED_ID_LEN_MAX) == 0)
+            return r;
     }
-    return n;
+    return NULL;
+}
+
+static const uint8_t *id_tag(const uint8_t *id)
+{
+    return id + 1 + CRED_ID_NONCE_SZ;
+}
+
+bool cred_store_active(const uint8_t *id)
+{
+    if (cred_store_load() != 0)
+        return false;
+    if (id[0] & CRED_ID_RESIDENT)
+        return cred_store_find(id) != NULL;
+    for (unsigned i = 0; i < vault.retired_count; ++i)
+        if (memcmp(id_tag(id), vault.retired[i], CRED_ID_TAG_SZ) == 0)
+            return false;
+    return true;
+}
+
+static int replace_slot(struct cred_record *slot, const struct cred_record *rec)
+{
+    if (slot->cred_id_len && !(slot->cred_id[0] & CRED_ID_RESIDENT) &&
+        (!rec || memcmp(slot->cred_id, rec->cred_id, CRED_ID_LEN_MAX) != 0)) {
+        if (vault.retired_count >= CRED_STORE_SLOTS)
+            return -1;
+        memcpy(vault.retired[vault.retired_count++], id_tag(slot->cred_id), CRED_ID_TAG_SZ);
+    }
+    if (rec)
+        *slot = *rec;
+    else
+        ForceZero(slot, sizeof(*slot));
+    return vault_save();
+}
+
+int cred_store_put(const struct cred_record *rec)
+{
+    struct cred_record *empty = NULL;
+    if (!rec || cred_store_load() != 0)
+        return -1;
+    for (unsigned i = 0; i < CRED_STORE_SLOTS; ++i) {
+        struct cred_record *r = &vault.slots[i];
+        if (!r->cred_id_len) {
+            if (!empty)
+                empty = r;
+        } else if (memcmp(r->rp_id_hash, rec->rp_id_hash, 32) == 0) {
+            return replace_slot(r, rec);
+        }
+    }
+    return empty ? replace_slot(empty, rec) : CRED_STORE_FULL;
+}
+
+int cred_store_delete(const struct cred_record *rec)
+{
+    for (unsigned i = 0; i < CRED_STORE_SLOTS; ++i)
+        if (rec == &vault.slots[i] && rec->cred_id_len)
+            return replace_slot(&vault.slots[i], NULL);
+    return -1;
 }
 
 void cred_store_wipe(void)
 {
-    ForceZero(slots, sizeof(slots));
-    vault_version = 0;
-    vault_loaded = false;
-    fidelio_flash_erase(FLASH_VAULT_A_OFF, FLASH_SECTOR_SIZE);
-    fidelio_flash_erase(FLASH_VAULT_B_OFF, FLASH_SECTOR_SIZE);
-    vault_cur_off = FLASH_VAULT_B_OFF;
+    cred_store_unload();
+    erase_legacy();
+    fidelio_flash_erase(FLASH_VAULT_A_OFF, VAULT_BANK_SIZE);
+    fidelio_flash_erase(FLASH_VAULT_B_OFF, VAULT_BANK_SIZE);
 }

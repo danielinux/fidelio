@@ -91,6 +91,7 @@ int ctap2_handle_cbor(const uint8_t *payload, uint16_t payload_len,
     *reply_len = (uint16_t)stub_ctap2_reply_len;
     return 0;
 }
+void ctap2_cancel_enumeration(void) {}
 void ctap2_reset_state(void) {}
 void fdo_reset(void) {}
 void fdo_init(void) {}

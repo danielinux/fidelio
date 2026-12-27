@@ -6,21 +6,24 @@ from pathlib import Path
 import unittest
 
 from cryptography import x509
+from fido2 import cbor
 from fido2.attestation import PackedAttestation
 from fido2.ctap import CtapError
 from fido2.ctap1 import Ctap1
-from fido2.ctap2 import ClientPin, Ctap2, PinProtocolV1, PinProtocolV2
+from fido2.ctap2 import ClientPin, CredentialManagement, Ctap2, PinProtocolV1, PinProtocolV2
 from fido2.hid import CAPABILITY, CTAPHID
 from fido2.utils import sha256
 
 RP = "example.test"
 MC = ClientPin.PERMISSION.MAKE_CREDENTIAL
 GA = ClientPin.PERMISSION.GET_ASSERTION
+CM = ClientPin.PERMISSION.CREDENTIAL_MGMT
 ERR = CtapError.ERR
 KEY = {"type": "public-key", "alg": -7}
 
 
 class Host:
+    cid = b"TEST"
     capabilities = CAPABILITY.CBOR
     lib = ct.CDLL(str(Path(__file__).with_name("ctap2.so")))
     lib.parse_u2fhid_packet.argtypes = [ct.c_char_p]
@@ -31,11 +34,12 @@ class Host:
     frame = (ct.c_ubyte * 64).in_dll(lib, "test_report")
     time = ct.c_uint64.in_dll(lib, "test_time_us")
     touch = ct.c_int.in_dll(lib, "test_touch")
+    partial_write = ct.c_int.in_dll(lib, "test_partial_write")
 
     def call(self, cmd, data, *args, **kwargs):
         # Exercise the firmware's actual 64-byte HID fragmentation in both
         # directions, including the final short frame and status word.
-        cid = b"TEST"
+        cid = self.cid
         initial = cid + struct.pack(">BH", 0x80 | cmd, len(data))
         self.lib.parse_u2fhid_packet((initial + data[:57]).ljust(64, b"\0"))
         for seq, pos in enumerate(range(57, len(data), 59)):
@@ -65,6 +69,8 @@ class Interop(unittest.TestCase):
     def setUp(self):
         Host.time.value = 0
         Host.touch.value = 1
+        Host.partial_write.value = 0
+        Host.lib.test_reset_seed()
         Host.lib.ctap2_reset_state()
         self.ctap = Ctap2(Host())
         self.pin = os.urandom(8).hex()
@@ -96,6 +102,7 @@ class Interop(unittest.TestCase):
         self.assertEqual(info.pin_uv_protocols, [2, 1])
         self.assertEqual(info.max_msg_size, 7609)
         self.assertTrue(info.options["pinUvAuthToken"])
+        self.assertTrue(CredentialManagement.is_update_supported(info))
         self.assertEqual(info.transports, ["usb"])
         self.assertEqual(ClientPin(self.ctap).protocol.VERSION, 2)
 
@@ -179,7 +186,7 @@ class Interop(unittest.TestCase):
         client.set_pin(self.pin)
         self.expect(ERR.PUAT_REQUIRED, self.register, rk=True)
         self.expect(ERR.UNAUTHORIZED_PERMISSION, client.get_pin_token,
-                    self.pin, ClientPin.PERMISSION.CREDENTIAL_MGMT)
+                    self.pin, ClientPin.PERMISSION.BIO_ENROLL)
         self.expect(ERR.MISSING_PARAMETER, client.get_pin_token, self.pin, MC)
         for perm, rp in ((GA, RP), (MC, "other.test"), (MC, RP)):
             token = client.get_pin_token(self.pin, perm, rp)
@@ -198,6 +205,216 @@ class Interop(unittest.TestCase):
         Host.time.value += 31_000_000
         self.expect(ERR.PIN_AUTH_INVALID, self.register, pin_uv_protocol=2,
                     pin_uv_param=client.protocol.authenticate(token, sha256(b"registration")))
+
+    def management(self, proto=None, rp=None, permission=CM):
+        client = ClientPin(self.ctap, proto)
+        token = client.get_pin_token(self.pin, permission, rp)
+        return CredentialManagement(self.ctap, client.protocol, token)
+
+    def test_management(self):
+        for proto in (PinProtocolV1(), PinProtocolV2()):
+            with self.subTest(protocol=proto.VERSION):
+                Host.lib.ctap2_reset_state()
+                other = self.register().auth_data.credential_data
+                cred = self.ctap.make_credential(
+                    sha256(b"registration"), {"id": RP},
+                    {"id": b"owner", "name": "Owner", "displayName": "Original"},
+                    [KEY], options={"rk": True}
+                ).auth_data.credential_data
+                ClientPin(self.ctap, proto).set_pin(self.pin)
+                cm = self.management(proto)
+                self.assertEqual(cm.get_metadata(), {1: 1, 2: 15})
+                rp_hash = sha256(RP.encode())
+                self.assertEqual(cm.enumerate_rps(), [{3: {"id": RP}, 4: rp_hash, 5: 1}])
+                entry, = cm.enumerate_creds(rp_hash)
+                desc = {"type": "public-key", "id": cred.credential_id}
+                self.assertEqual(entry[6], {"id": b"owner", "name": "Owner",
+                                            "displayName": "Original"})
+                self.assertEqual(entry[7], desc)
+                self.assertEqual(entry[8], cred.public_key)
+                self.assertEqual(entry[9], 1)
+                self.expect(ERR.NOT_ALLOWED, cm.enumerate_creds_next)
+                self.expect(ERR.INVALID_PARAMETER, cm.update_user_info, desc, {"id": b"new"})
+                user = {"id": b"owner", "name": "a" * 63 + "é", "displayName": "New"}
+                cm.update_user_info(desc, user)
+                user["name"] = "a" * 63
+                self.assertEqual(cm.enumerate_creds_begin(rp_hash)[6], user)
+                # python-fido2 2.2.1 maps empty names to arrays at its
+                # WebAuthn layer. Send an actual empty CBOR text string.
+                client = ClientPin(self.ctap, proto)
+                token = client.get_pin_token(self.pin, CM)
+                params = {2: desc, 3: {"id": b"owner", "name": ""}}
+                auth = proto.authenticate(token, b"\x07" + cbor.encode(params))
+                self.ctap.credential_mgmt(7, params, proto.VERSION, auth)
+                cm = self.management(proto)
+                self.assertEqual(cm.enumerate_creds_begin(rp_hash)[6], {"id": b"owner"})
+                self.expect(ERR.NO_CREDENTIALS, cm.delete_cred,
+                            {"type": "public-key", "id": other.credential_id})
+                cm.delete_cred(desc)
+                self.expect(ERR.NO_CREDENTIALS, cm.delete_cred, desc)
+                self.assertEqual(cm.get_metadata(), {1: 0, 2: 16})
+                self.assertEqual(cm.enumerate_rps(), [])
+                self.assertEqual(cm.enumerate_creds(rp_hash), [])
+                self.expect(ERR.NO_CREDENTIALS, self.assertion, cred, rk=True)
+                self.expect(ERR.NO_CREDENTIALS, self.assertion, cred)
+                self.assertion(other)
+
+    def test_management_permissions(self):
+        cred = self.register(rk=True).auth_data.credential_data
+        other = self.register("other.test", rk=True).auth_data.credential_data
+        desc = {"type": "public-key", "id": other.credential_id}
+        self.expect(ERR.PUAT_REQUIRED, self.ctap.credential_mgmt, 1)
+        client = ClientPin(self.ctap)
+        client.set_pin(self.pin)
+        self.expect(ERR.PIN_AUTH_INVALID, self.management(permission=GA, rp=RP).get_metadata)
+        legacy = CredentialManagement(self.ctap, client.protocol, client.get_pin_token(self.pin))
+        self.expect(ERR.PIN_AUTH_INVALID, legacy.get_metadata)
+        cm = self.management(rp=RP)
+        self.expect(ERR.PIN_AUTH_INVALID, cm.get_metadata)
+        self.expect(ERR.PIN_AUTH_INVALID, cm.enumerate_rps_begin)
+        self.expect(ERR.PIN_AUTH_INVALID, cm.enumerate_creds_begin, sha256(b"other.test"))
+        self.expect(ERR.PIN_AUTH_INVALID, cm.delete_cred, desc)
+        self.expect(ERR.PIN_AUTH_INVALID, cm.update_user_info, desc, {"id": b"owner"})
+        entry = cm.enumerate_creds_begin(sha256(RP.encode()))
+        self.assertEqual(entry[7]["id"], cred.credential_id)
+        cm.update_user_info(entry[7], {"id": b"owner", "name": "New"})
+        cm.delete_cred(entry[7])
+        self.assertEqual(self.management().get_metadata(), {1: 1, 2: 15})
+
+    def test_management_authentication(self):
+        cred = self.register(rk=True).auth_data.credential_data
+        client = ClientPin(self.ctap)
+        client.set_pin(self.pin)
+        token = client.get_pin_token(self.pin, CM)
+        params = {2: {"type": "public-key", "id": cred.credential_id}}
+        auth = client.protocol.authenticate(token, b"\x06" + cbor.encode(params))
+        send = self.ctap.credential_mgmt
+        self.expect(ERR.MISSING_PARAMETER, send, 6, None, 2, auth)
+        self.expect(ERR.INVALID_PARAMETER, send, 6, params, 3, auth)
+        self.expect(ERR.PIN_AUTH_INVALID, send, 6, params, 2, auth[:16])
+        self.expect(ERR.PIN_AUTH_INVALID, send, 7, params, 2, auth)
+        self.expect(ERR.PIN_AUTH_INVALID, send, 6, {**params, 3: {"id": b"owner"}}, 2, auth)
+        self.expect(ERR.PIN_AUTH_INVALID, send, 6, params, 2, auth)
+        self.assertEqual(self.management().get_metadata()[1], 1)
+
+    def test_management_enumeration(self):
+        accounts = {}
+        for alg in self.ctap.info.algorithms:
+            rp = f"site{len(accounts)}.test"
+            accounts[rp] = self.register(rp, alg, rk=True).auth_data.credential_data
+        ClientPin(self.ctap).set_pin(self.pin)
+        cm = self.management()
+        self.expect(ERR.NOT_ALLOWED, cm.enumerate_rps_next)
+        rps = cm.enumerate_rps()
+        self.assertEqual([r[3]["id"] for r in rps], list(accounts))
+        self.expect(ERR.NOT_ALLOWED, cm.enumerate_rps_next)
+        for rec in rps:
+            rp = rec[3]["id"]
+            self.assertEqual(rec[4], sha256(rp.encode()))
+            entry, = cm.enumerate_creds(rec[4])
+            self.assertEqual(entry[7]["id"], accounts[rp].credential_id)
+            self.assertEqual(entry[8], accounts[rp].public_key)
+        cm.enumerate_rps_begin()
+        self.ctap.get_info()
+        self.expect(ERR.NOT_ALLOWED, cm.enumerate_rps_next)
+        cm.enumerate_rps_begin()
+        self.ctap.device.cid = b"NEXT"
+        self.expect(ERR.NOT_ALLOWED, cm.enumerate_rps_next)
+        cm.enumerate_rps_begin()
+        Host.time.value += 31_000_000
+        self.expect(ERR.NOT_ALLOWED, cm.enumerate_rps_next)
+        self.expect(ERR.PIN_AUTH_INVALID, cm.get_metadata)
+
+    def test_management_capacity(self):
+        original = self.register(rk=True).auth_data.credential_data
+        for i in range(15):
+            self.register(f"rp{i}.test", rk=True)
+        self.expect(ERR.KEY_STORE_FULL, self.register, "full.test", rk=True)
+        replacement = self.register(rk=True).auth_data.credential_data
+        self.expect(ERR.NO_CREDENTIALS, self.assertion, original)
+        self.assertion(replacement, rk=True)
+        ClientPin(self.ctap).set_pin(self.pin)
+        cm = self.management()
+        self.assertEqual(cm.get_metadata(), {1: 16, 2: 0})
+        cm.delete_cred({"id": replacement.credential_id, "type": "public-key"})
+        self.assertEqual([r[3]["id"] for r in cm.enumerate_rps()],
+                         [f"rp{i}.test" for i in range(15)])
+
+    def test_management_long_rp(self):
+        rp = "https://" + "a" * 280 + ".test"
+        cred = self.register(rp, rk=True).auth_data.credential_data
+        ClientPin(self.ctap).set_pin(self.pin)
+        cm = self.management()
+        entry, = cm.enumerate_rps()
+        label = entry[3]["id"]
+        self.assertEqual(label, "https:…" + rp[-246:])
+        self.assertEqual(entry[4], sha256(rp.encode()))
+        self.assertEqual(cm.enumerate_creds(sha256(label.encode())), [])
+        self.assertEqual(cm.enumerate_creds_begin(entry[4])[7]["id"], cred.credential_id)
+
+    def test_vault_migration(self):
+        # The legacy format stored only the RP hash. Its discoverable and
+        # stateless credential IDs had identical layouts. Build a fixture
+        # using a synthetic registration and the host's test-only seed.
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
+        cred = self.register().auth_data.credential_data
+        other = self.register().auth_data.credential_data
+        rp_hash = sha256(RP.encode())
+        record = struct.pack("<32s65sB64sB33s", rp_hash, cred.credential_id, 65,
+                             b"owner", 5, b"a" * 31 + b"\xc3")
+        payload = record.ljust(16 * 196, b"\0")
+        nonce = os.urandom(12)
+        header = struct.pack("<II12s", 0x46564C54, 7, nonce)
+        info = b"fidelio-rk-db" + (7).to_bytes(4, "big")
+        key = HKDFExpand(hashes.SHA256(), 32, info).derive(bytes(32))
+        sealed = ChaCha20Poly1305(key).encrypt(nonce, payload, header)
+        page = header + sealed[-16:] + struct.pack("<Hxx", len(payload)) + sealed[:-16]
+        flash = (ct.c_ubyte * (2 * 1024 * 1024)).in_dll(Host.lib, "test_flash")
+        flash[0x74000:0x74000 + len(page)] = page
+        Host.lib.cred_store_unload()
+        client = ClientPin(self.ctap)
+        client.set_pin(self.pin)
+        cm = self.management()
+        legacy, = cm.enumerate_rps()
+        self.assertEqual(legacy[4], rp_hash)
+        self.assertNotIn("id", legacy[3])
+        entry = cm.enumerate_creds_begin(rp_hash)
+        self.assertEqual(entry[6]["name"], "a" * 31)
+        self.assertEqual(entry[8], cred.public_key)
+        Host.partial_write.value = 1
+        self.expect(ERR.OTHER, cm.delete_cred, entry[7])
+        self.assertEqual(bytes(flash[0x74000:0x74000 + len(page)]), page)
+        self.assertion(cred, rk=True)
+        self.assertNotIn("id", self.management().enumerate_rps()[0][3])
+        token = client.get_pin_token(self.pin, GA, RP)
+        self.assertion(cred, rk=True, pin_uv_protocol=2,
+                       pin_uv_param=client.protocol.authenticate(token, sha256(b"login")))
+        self.assertEqual(bytes(flash[0x74000:0x75000]), b"\xff" * 4096)
+        self.assertNotIn(RP.encode(), bytes(flash[0x78000:0x7e000]))
+        Host.lib.cred_store_unload()
+        cm = self.management()
+        self.assertEqual(cm.enumerate_rps()[0][3], {"id": RP})
+        cm.delete_cred(entry[7])
+        Host.lib.cred_store_unload()
+        self.expect(ERR.NO_CREDENTIALS, self.assertion, cred)
+        self.assertion(other)
+
+    def test_vault_interrupted_save(self):
+        Host.partial_write.value = 1
+        self.expect(ERR.OTHER, self.register, rk=True)
+        cred = self.register(rk=True).auth_data.credential_data
+        ClientPin(self.ctap).set_pin(self.pin)
+        cm = self.management()
+        desc = {"id": cred.credential_id, "type": "public-key"}
+        Host.partial_write.value = 1
+        self.expect(ERR.OTHER, cm.delete_cred, desc)
+        self.assertEqual(cm.get_metadata()[1], 1)
+        self.assertion(cred, rk=True)
+        self.management().delete_cred(desc)
+        Host.lib.cred_store_unload()
+        self.expect(ERR.NO_CREDENTIALS, self.assertion, cred)
 
     def test_hmac_secret(self):
         reg = self.register(extensions={"hmac-secret": True})

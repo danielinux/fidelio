@@ -45,7 +45,8 @@
 
 #define CRED_STORE_SLOTS      16
 #define CRED_STORE_USER_MAX   64
-#define CRED_STORE_NAME_MAX   32
+#define CRED_STORE_NAME_MAX   64
+#define CRED_STORE_RP_MAX     255
 
 struct cred_record {
     uint8_t rp_id_hash[32];
@@ -54,6 +55,8 @@ struct cred_record {
     uint8_t user_id[CRED_STORE_USER_MAX];
     uint8_t user_id_len;
     char    user_name[CRED_STORE_NAME_MAX + 1];
+    char    display_name[CRED_STORE_NAME_MAX + 1];
+    char    rp_id[CRED_STORE_RP_MAX + 1]; /* Empty for older registrations. */
 };
 
 /* Load and decrypt the vault. Safe to call repeatedly; the first call after
@@ -61,20 +64,20 @@ struct cred_record {
  * vault is an empty one), non-zero if it exists but fails authentication.
  */
 int cred_store_load(void);
+void cred_store_unload(void);
 
-/* Add or replace the credential for (rp_id_hash, user_id). Re-encrypts and
- * persists the whole vault under a freshly derived key.
- */
+/* One slot per RP. Returns 0 on success, CRED_STORE_FULL when no slot is
+ * available, or a negative error on failure to load or persist the vault. */
+#define CRED_STORE_FULL 1
 int cred_store_put(const struct cred_record *rec);
+int cred_store_delete(const struct cred_record *rec);
+const struct cred_record *cred_store_get(const uint8_t *rp_id_hash);
+const struct cred_record *cred_store_find(const uint8_t *cred_id);
+const struct cred_record *cred_store_at(unsigned slot);
+unsigned cred_store_used(void);
 
-/* Nth credential for this relying party, in slot order. Returns NULL when
- * there is no Nth one.
- */
-const struct cred_record *cred_store_get(const uint8_t *rp_id_hash,
-                                         unsigned index);
-
-/* How many credentials this relying party has. */
-unsigned cred_store_count(const uint8_t *rp_id_hash);
+/* Called only after validating the credential ID and RP binding. */
+bool cred_store_active(const uint8_t *cred_id);
 
 /* Erase the vault (factory reset). */
 void cred_store_wipe(void);
